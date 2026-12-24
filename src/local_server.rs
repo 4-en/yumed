@@ -1,0 +1,500 @@
+use crate::node_manager::NodeManager;
+use anyhow::{anyhow, Result};
+use axum::{
+    extract::{Request, State},
+    http::{header, uri::Authority, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tower_http::cors::CorsLayer;
+use tracing::{info, warn};
+
+pub const DEFAULT_LOCAL_PORT: u16 = 24848;
+
+/// The only website allowed to control the daemon unless more are explicitly configured.
+pub const DEFAULT_ALLOWED_ORIGIN: &str = "https://yume.host";
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ConnectPayload {
+    pub node_id: String,
+    pub token: String,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub model_source: Option<String>,
+    #[serde(default)]
+    pub model_name: Option<String>,
+    #[serde(default)]
+    pub node_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_secret: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct DisconnectPayload {
+    pub node_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct StartPayload {
+    pub node_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct StopPayload {
+    #[serde(default)]
+    pub node_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ApiResponse {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ConfiguredNodeSummary {
+    pub node_id: String,
+    pub model_name: Option<String>,
+    pub model_source: Option<String>,
+    #[serde(default)]
+    pub node_type: Option<String>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    pub enabled: bool,
+    pub is_running: bool,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct NodesResponse {
+    pub status: String,
+    pub nodes: Vec<String>,
+    pub details: Vec<ConfiguredNodeSummary>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+    pub active_nodes: Vec<String>,
+}
+
+pub fn get_default_work_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".yume")
+    } else {
+        PathBuf::from(".yume")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Server Builder
+// ---------------------------------------------------------------------------
+
+/// Validates a web origin such as `http://localhost:8080`. Wildcards are not supported.
+pub fn parse_origin(value: &str) -> Result<String, String> {
+    let origin = value.trim().trim_end_matches('/').to_ascii_lowercase();
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or("");
+    let valid = !authority.contains(['*', '@']) && authority.parse::<Authority>().is_ok();
+    if !valid {
+        return Err(format!(
+            "invalid origin '{value}', expected something like http://localhost:8080"
+        ));
+    }
+    Ok(origin)
+}
+
+/// Accepts `localhost` and IP literals. Any other name could be an attacker's domain
+/// re-pointed at this machine (DNS rebinding), which would bypass the origin check.
+fn is_trusted_host(headers: &HeaderMap) -> bool {
+    let Some(authority) = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.parse::<Authority>().ok())
+    else {
+        return false;
+    };
+    let host = authority.host().trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Rejects untrusted browser requests before they reach a handler. CORS headers alone only
+/// stop a page from reading responses; simple cross-site POSTs would still be executed.
+/// Requests without an Origin header (the CLI, curl) are allowed.
+async fn guard_request(
+    State(allowed): State<Arc<Vec<HeaderValue>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let error = if !is_trusted_host(req.headers()) {
+        "Untrusted Host header. Use localhost or an IP address.".to_string()
+    } else {
+        match req.headers().get(header::ORIGIN) {
+            Some(origin) if !allowed.contains(origin) => format!(
+                "Origin {:?} is not allowed. Use --allow-origin to trust it.",
+                origin
+            ),
+            _ => return next.run(req).await,
+        }
+    };
+
+    warn!("Rejected {} {}: {}", req.method(), req.uri().path(), error);
+    let body = ApiResponse {
+        status: "error".to_string(),
+        message: None,
+        error: Some(error),
+    };
+    (StatusCode::FORBIDDEN, Json(body)).into_response()
+}
+
+/// `extra_origins` are trusted in addition to [`DEFAULT_ALLOWED_ORIGIN`].
+pub fn build_router(node_manager: Arc<NodeManager>, extra_origins: &[String]) -> Result<Router> {
+    let mut allowed = vec![HeaderValue::from_static(DEFAULT_ALLOWED_ORIGIN)];
+    for origin in extra_origins {
+        let origin = parse_origin(origin).map_err(|e| anyhow!(e))?;
+        allowed.push(HeaderValue::from_str(&origin)?);
+    }
+
+    let cors = CorsLayer::new()
+        .allow_origin(allowed.clone())
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::CONTENT_TYPE]);
+
+    Ok(Router::new()
+        .route("/health", get(handle_health))
+        .route("/api/health", get(handle_health))
+        .route("/api/nodes", get(handle_list_nodes))
+        .route("/api/connect", post(handle_connect))
+        .route("/api/start", post(handle_start))
+        .route("/api/nodes/start", post(handle_start))
+        .route("/api/stop", post(handle_stop))
+        .route("/api/nodes/stop", post(handle_stop))
+        .route("/api/disconnect", post(handle_disconnect))
+        .layer(cors)
+        // Added last so it runs first, including for CORS preflights
+        .layer(middleware::from_fn_with_state(Arc::new(allowed), guard_request))
+        .with_state(node_manager))
+}
+
+async fn handle_health(State(mgr): State<Arc<NodeManager>>) -> Json<HealthResponse> {
+    let nodes = mgr.list_nodes().await;
+    Json(HealthResponse {
+        status: "ok".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        active_nodes: nodes,
+    })
+}
+
+async fn handle_list_nodes(State(mgr): State<Arc<NodeManager>>) -> Json<NodesResponse> {
+    let running_nodes = mgr.list_nodes().await;
+    let configured_nodes = mgr.get_configured_nodes().await;
+    let mut fingerprints = mgr.fingerprints().await;
+
+    let details: Vec<ConfiguredNodeSummary> = configured_nodes
+        .into_iter()
+        .map(|n| {
+            let is_running = running_nodes.contains(&n.node_id);
+            ConfiguredNodeSummary {
+                fingerprint: fingerprints.remove(&n.node_id),
+                node_id: n.node_id,
+                model_name: n.model_name,
+                model_source: n.model_source,
+                node_type: n.node_type,
+                relay_url: Some(n.relay_url),
+                enabled: n.enabled,
+                is_running,
+                last_error: n.last_error,
+            }
+        })
+        .collect();
+
+    Json(NodesResponse {
+        status: "ok".to_string(),
+        nodes: running_nodes,
+        details,
+    })
+}
+
+async fn handle_connect(
+    State(mgr): State<Arc<NodeManager>>,
+    Json(payload): Json<ConnectPayload>,
+) -> Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)> {
+    match mgr.connect(payload).await {
+        Ok(msg) => Ok(Json(ApiResponse {
+            status: "ok".to_string(),
+            message: Some(msg),
+            error: None,
+        })),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse {
+                status: "error".to_string(),
+                message: None,
+                error: Some(e.to_string()),
+            }),
+        )),
+    }
+}
+
+async fn handle_start(
+    State(mgr): State<Arc<NodeManager>>,
+    Json(payload): Json<StartPayload>,
+) -> Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)> {
+    match mgr.start_node(&payload.node_id).await {
+        Ok(msg) => Ok(Json(ApiResponse {
+            status: "ok".to_string(),
+            message: Some(msg),
+            error: None,
+        })),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse {
+                status: "error".to_string(),
+                message: None,
+                error: Some(e.to_string()),
+            }),
+        )),
+    }
+}
+
+async fn handle_stop(
+    State(mgr): State<Arc<NodeManager>>,
+    payload: Option<Json<StopPayload>>,
+) -> Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)> {
+    if let Some(Json(p)) = payload {
+        if let Some(node_id) = p.node_id {
+            if !node_id.trim().is_empty() {
+                // Stop single node
+                match mgr.stop_node(node_id.trim()).await {
+                    Ok(msg) => {
+                        return Ok(Json(ApiResponse {
+                            status: "ok".to_string(),
+                            message: Some(msg),
+                            error: None,
+                        }))
+                    }
+                    Err(e) => {
+                        return Err((
+                            StatusCode::NOT_FOUND,
+                            Json(ApiResponse {
+                                status: "error".to_string(),
+                                message: None,
+                                error: Some(e.to_string()),
+                            }),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    // Stop whole daemon process
+    let mgr_clone = Arc::clone(&mgr);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        mgr_clone.shutdown.notify_one();
+    });
+
+    Ok(Json(ApiResponse {
+        status: "ok".to_string(),
+        message: Some("Stopping yumed daemon...".to_string()),
+        error: None,
+    }))
+}
+
+async fn handle_disconnect(
+    State(mgr): State<Arc<NodeManager>>,
+    Json(payload): Json<DisconnectPayload>,
+) -> Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)> {
+    match mgr.disconnect_node(&payload.node_id).await {
+        Ok(msg) => Ok(Json(ApiResponse {
+            status: "ok".to_string(),
+            message: Some(msg),
+            error: None,
+        })),
+        Err(e) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiResponse {
+                status: "error".to_string(),
+                message: None,
+                error: Some(e.to_string()),
+            }),
+        )),
+    }
+}
+
+pub async fn run_local_server(
+    host: &str,
+    port: u16,
+    node_manager: Arc<NodeManager>,
+    extra_origins: &[String],
+) -> Result<()> {
+    let app = build_router(node_manager, extra_origins)?;
+    let ip: std::net::IpAddr = host
+        .parse()
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+    let addr = SocketAddr::from((ip, port));
+    if !ip.is_loopback() {
+        warn!(
+            "Listening on {}: anyone who can reach this port can control yumed. Restrict access to it.",
+            ip
+        );
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    info!("yumed local HTTP server listening on http://{}", addr);
+
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Client for CLI commands
+// ---------------------------------------------------------------------------
+
+pub struct LocalDaemonClient {
+    client: Client,
+    base_url: String,
+}
+
+impl LocalDaemonClient {
+    pub fn new(port: u16) -> Self {
+        Self {
+            client: Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap_or_default(),
+            base_url: format!("http://127.0.0.1:{}", port),
+        }
+    }
+
+    pub async fn is_running(&self) -> bool {
+        let url = format!("{}/health", self.base_url);
+        match self
+            .client
+            .get(&url)
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+        {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
+    pub async fn get_health(&self) -> Result<HealthResponse> {
+        let url = format!("{}/health", self.base_url);
+        let resp = self.client.get(&url).send().await?;
+        let health = resp.json::<HealthResponse>().await?;
+        Ok(health)
+    }
+
+    pub async fn list_nodes(&self) -> Result<NodesResponse> {
+        let url = format!("{}/api/nodes", self.base_url);
+        let resp = self.client.get(&url).send().await?;
+        let data = resp.json::<NodesResponse>().await?;
+        Ok(data)
+    }
+
+    pub async fn connect_node(&self, payload: &ConnectPayload) -> Result<String> {
+        let url = format!("{}/api/connect", self.base_url);
+        let resp = self.client.post(&url).json(payload).send().await?;
+        let status = resp.status();
+        let api_resp = resp.json::<ApiResponse>().await?;
+
+        if status.is_success() {
+            Ok(api_resp.message.unwrap_or_else(|| "Connected".to_string()))
+        } else {
+            Err(anyhow!(api_resp
+                .error
+                .unwrap_or_else(|| "Failed to connect node".to_string())))
+        }
+    }
+
+    pub async fn start_node(&self, node_id: &str) -> Result<String> {
+        let url = format!("{}/api/start", self.base_url);
+        let payload = StartPayload {
+            node_id: node_id.to_string(),
+        };
+        let resp = self.client.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        let api_resp = resp.json::<ApiResponse>().await?;
+
+        if status.is_success() {
+            Ok(api_resp
+                .message
+                .unwrap_or_else(|| format!("Started node '{}'", node_id)))
+        } else {
+            Err(anyhow!(api_resp
+                .error
+                .unwrap_or_else(|| format!("Failed to start node '{}'", node_id))))
+        }
+    }
+
+    pub async fn stop_node(&self, node_id: &str) -> Result<String> {
+        let url = format!("{}/api/stop", self.base_url);
+        let payload = StopPayload {
+            node_id: Some(node_id.to_string()),
+        };
+        let resp = self.client.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        let api_resp = resp.json::<ApiResponse>().await?;
+
+        if status.is_success() {
+            Ok(api_resp
+                .message
+                .unwrap_or_else(|| format!("Stopped node '{}'", node_id)))
+        } else {
+            Err(anyhow!(api_resp
+                .error
+                .unwrap_or_else(|| format!("Failed to stop node '{}'", node_id))))
+        }
+    }
+
+    pub async fn disconnect_node(&self, node_id: &str) -> Result<String> {
+        let url = format!("{}/api/disconnect", self.base_url);
+        let payload = DisconnectPayload {
+            node_id: node_id.to_string(),
+        };
+        let resp = self.client.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        let api_resp = resp.json::<ApiResponse>().await?;
+
+        if status.is_success() {
+            Ok(api_resp
+                .message
+                .unwrap_or_else(|| "Disconnected".to_string()))
+        } else {
+            Err(anyhow!(api_resp
+                .error
+                .unwrap_or_else(|| "Failed to disconnect node".to_string())))
+        }
+    }
+
+    pub async fn stop_daemon(&self) -> Result<String> {
+        let url = format!("{}/api/stop", self.base_url);
+        let payload = StopPayload { node_id: None };
+        let resp = self.client.post(&url).json(&payload).send().await?;
+        let api_resp = resp.json::<ApiResponse>().await?;
+        Ok(api_resp
+            .message
+            .unwrap_or_else(|| "Stopped daemon".to_string()))
+    }
+}

@@ -1,0 +1,42 @@
+[package]
+name = "yumed"
+version = "0.2.0"
+edition = "2021"
+authors = ["yume.host Team"]
+description = "Runs local AI models on your machine and connects them, end-to-end encrypted, to yume.host"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/4-en/yumed"
+homepage = "https://yume.host"
+readme = "README.md"
+
+[lib]
+name = "yume_engine"
+
+[[bin]]
+name = "yumed"
+path = "src/bin/yumed.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "rustls-tls-native-roots", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+anyhow = "1.0"
+axum = "0.7"
+tower-http = { version = "0.5", features = ["cors"] }
+rand = "0.8"
+hpke = { version = "0.15", default-features = false, features = ["alloc", "aes", "hkdfsha2", "nistp", "getrandom"] }
+hkdf = "0.12"
+hmac = "0.12"
+aes-gcm = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

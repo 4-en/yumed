@@ -1,0 +1,15 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+*.pdb
+
+# Python artifacts (for test scripts / daemon)
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv
+venv/
+
+# Environment files
+.env
