@@ -1,8 +1,10 @@
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use yume_engine::hardware::HardwareBackend;
-use yume_engine::llama_manager::LlamaManager;
+use yume_engine::llama_manager::{LlamaManager, ReplyPart};
 use yume_engine::local_server::{self, ConnectPayload, LocalDaemonClient};
 use yume_engine::node_manager::NodeManager;
+use yume_engine::tools::MAX_USES;
 
 #[test]
 fn test_hardware_detection() {
@@ -25,10 +27,11 @@ async fn test_llama_manager_mock_stream() {
     let tokens_clone = Arc::clone(&tokens);
 
     let res = manager
-        .stream_inference("Hello yume.host", &[], move |token| {
+        .stream_inference(vec![json!({ "role": "user", "content": "Hello yume.host" })], &[], move |part| {
             let t = Arc::clone(&tokens_clone);
             async move {
-                t.lock().unwrap().push(token);
+                let ReplyPart::Text(text) = part else { panic!("{part:?}") };
+                t.lock().unwrap().push(text);
                 Ok(())
             }
         })
@@ -713,8 +716,9 @@ async fn test_reply_survives_any_packet_boundaries() {
     let manager = LlamaManager::new(dir.path().to_path_buf(), Some(url), false, None, None);
     let reply = std::sync::Mutex::new(String::new());
     manager
-        .stream_inference("hi", &[], |token| {
-            reply.lock().unwrap().push_str(&token);
+        .stream_inference(vec![json!({ "role": "user", "content": "hi" })], &[], |part| {
+            let ReplyPart::Text(text) = part else { panic!("{part:?}") };
+            reply.lock().unwrap().push_str(&text);
             async { Ok(()) }
         })
         .await
@@ -952,4 +956,152 @@ fn test_recommended_model_suits_the_computer() {
 
     let here = System::detect(std::path::Path::new("."));
     assert!(here.ram_gb > 1.0 && here.free_disk_gb.unwrap() > 0.0, "{here:?}");
+}
+
+/// Answers each request with the next of these bodies and records what was asked.
+async fn serve_in_order(answers: Vec<(u16, String)>) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::{extract::State, http::StatusCode, Json, Router};
+    type Shared = (Arc<std::sync::Mutex<std::collections::VecDeque<(u16, String)>>>, Arc<std::sync::Mutex<Vec<Value>>>);
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let state: Shared = (Arc::new(std::sync::Mutex::new(answers.into())), requests.clone());
+    let app = Router::new()
+        .fallback(|State((answers, requests)): State<Shared>, Json(body): Json<Value>| async move {
+            requests.lock().unwrap().push(body);
+            let (status, body) = answers.lock().unwrap().pop_front().expect("too many requests");
+            (StatusCode::from_u16(status).unwrap(), body)
+        })
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, requests)
+}
+
+fn deltas(deltas: &[Value]) -> (u16, String) {
+    let lines: Vec<String> =
+        deltas.iter().map(|d| format!("data: {}\n\n", json!({ "choices": [{ "delta": d }] }))).collect();
+    (200, lines.concat() + "data: [DONE]\n\n")
+}
+
+fn search_answer(text: &str) -> (u16, String) {
+    let message = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+    (200, format!("event: message\ndata: {message}\n\n"))
+}
+
+async fn ask_with_tools(
+    model: Vec<(u16, String)>,
+    search: Vec<(u16, String)>,
+    tools: &[&str],
+) -> (Vec<ReplyPart>, Vec<Value>, Vec<Value>) {
+    let (model_url, model_requests) = serve_in_order(model).await;
+    let (search_url, searches) = serve_in_order(search).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = LlamaManager::new(dir.path().to_path_buf(), Some(model_url), false, None, None);
+    manager.tools.search_url = search_url;
+    let parts = std::sync::Mutex::new(Vec::new());
+    let tools: Vec<String> = tools.iter().map(|t| t.to_string()).collect();
+    manager
+        .stream_inference(vec![json!({ "role": "user", "content": "Newest Rust?" })], &tools, |part| {
+            parts.lock().unwrap().push(part);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+    let (asked, searched) = (model_requests.lock().unwrap().clone(), searches.lock().unwrap().clone());
+    (parts.into_inner().unwrap(), asked, searched)
+}
+
+fn search_call(query: &str) -> (u16, String) {
+    let arguments = json!({ "query": query }).to_string();
+    let (start, end) = arguments.split_at(5);
+    deltas(&[
+        json!({ "reasoning_content": "I should look." }),
+        json!({ "tool_calls": [{ "index": 0, "id": "a1", "function": { "name": "web_search", "arguments": start } }] }),
+        json!({ "tool_calls": [{ "index": 0, "function": { "arguments": end } }] }),
+    ])
+}
+
+#[tokio::test]
+async fn test_model_can_search_the_web() {
+    let found = "Title: Rust 1.101\nURL: https://rust-lang.org/a\nPublished: 2026-12-24\nAuthor: N/A\nHighlights:\nIt is out.\n\n---\n\nTitle: Trick\nURL: javascript:alert(1)\nHighlights:\nx";
+    let (parts, asked, searched) = ask_with_tools(
+        vec![search_call("newest Rust"), deltas(&[json!({ "content": "1.101" })])],
+        vec![(429, String::new()), search_answer(found)],
+        &["web_search", "delete_files"],
+    )
+    .await;
+
+    let [ReplyPart::Tool(start), ReplyPart::Tool(end), ReplyPart::Text(text)] = &parts[..] else { panic!("{parts:?}") };
+    assert_eq!((start.input.as_str(), start.done, end.done, start.id == end.id), ("newest Rust", false, true, true));
+    let urls: Vec<&str> = end.sources.iter().map(|s| s.url.as_str()).collect();
+    assert_eq!((urls, text.as_str()), (vec!["https://rust-lang.org/a"], "1.101"));
+
+    assert_eq!(searched.len(), 2, "a short limit is waited out");
+    assert_eq!(searched[1]["params"]["arguments"]["query"], "newest Rust");
+    assert_eq!(asked[0]["tools"].as_array().unwrap().len(), 1, "unknown tools are not offered");
+    assert_eq!(asked[0]["messages"][0]["role"], "system");
+    let messages = asked[1]["messages"].as_array().unwrap();
+    let [.., call, result] = &messages[..] else { panic!() };
+    assert_eq!((&call["reasoning_content"], &call["tool_calls"][0]["id"]), (&json!("I should look."), &json!("a1")));
+    assert_eq!(result["tool_call_id"], "a1");
+    assert!(result["content"].as_str().unwrap().contains("It is out.") && !result["content"].as_str().unwrap().contains("javascript"));
+}
+
+#[tokio::test]
+async fn test_tools_fail_and_end_cleanly() {
+    // Without permission, nothing about tools reaches the model
+    let (_, asked, _) = ask_with_tools(vec![deltas(&[json!({ "content": "Hi" })])], vec![], &[]).await;
+    assert!(asked[0].get("tools").is_none() && asked[0]["messages"].as_array().unwrap().len() == 1);
+
+    // The model hears about a failure and still answers
+    let model = vec![search_call("a"), search_call(""), deltas(&[json!({ "content": "Sorry" })])];
+    let (parts, asked, searched) = ask_with_tools(model, vec![(500, String::new())], &["web_search"]).await;
+    let errors: Vec<_> = parts.iter().filter_map(|p| match p { ReplyPart::Tool(t) => t.error.clone(), _ => None }).collect();
+    assert_eq!((errors.len(), searched.len()), (2, 1), "{errors:?}");
+    assert!(asked[2].to_string().contains("error 500") && parts.last() == Some(&ReplyPart::Text("Sorry".into())));
+
+    // A model that never stops searching is cut off
+    let model = (0..=MAX_USES).map(|_| search_call("again")).collect();
+    let search = (0..MAX_USES).map(|_| search_answer("nothing")).collect();
+    let (_, asked, searched) = ask_with_tools(model, search, &["web_search"]).await;
+    assert_eq!((asked.len(), searched.len()), (MAX_USES + 1, MAX_USES));
+    let last = &asked[MAX_USES];
+    assert!(asked[0].get("tools").is_some() && last.get("tools").is_none());
+    let messages = last["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "only the instructions and the question with the results");
+    let question = messages[1]["content"].as_str().unwrap();
+    assert!(question.starts_with("Newest Rust?") && question.matches("No results").count() == MAX_USES);
+}
+
+#[test]
+fn test_dates_for_models() {
+    use yume_engine::tools::date;
+    for (time, text) in [
+        (0, "1 January 1970"), (951_782_400, "29 February 2000"), (1_798_145_623, "24 December 2026"),
+        (1_798_761_599, "31 December 2026"), (1_798_761_600, "1 January 2027"),
+    ] {
+        assert_eq!(date(time), text);
+    }
+}
+
+#[tokio::test]
+async fn test_small_models_first_decide_whether_to_search() {
+    use std::sync::atomic::Ordering;
+    let word = |w: &str| (200, json!({ "choices": [{ "message": { "content": w } }] }).to_string());
+    let reply = || deltas(&[json!({ "content": "Hi" })]);
+    let (url, requests) =
+        serve_in_order(vec![word("no"), reply(), word("yes"), reply(), (500, String::new()), reply()]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = LlamaManager::new(dir.path().to_path_buf(), Some(url), false, None, None);
+    manager.checks_before_search.store(true, Ordering::SeqCst);
+    let user = |text: &str| json!({ "role": "user", "content": text });
+    for _ in 0..3 {
+        let messages = vec![user("Weather in Berlin?"), json!({ "role": "assistant", "content": "7 °C" }), user("And Hamburg?")];
+        manager.stream_inference(messages, &["web_search".into()], |_| async { Ok(()) }).await.unwrap();
+    }
+    let requests = requests.lock().unwrap();
+    let last = requests[0]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["content"], "Message: Weather in Berlin? / And Hamburg?");
+    let offered: Vec<bool> = [1, 3, 5].iter().map(|&i| requests[i].get("tools").is_some()).collect();
+    assert_eq!(offered, [false, true, true], "no, yes, and a failed check");
 }

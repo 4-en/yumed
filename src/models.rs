@@ -24,6 +24,8 @@ pub struct Model {
     pub license: String,
     /// Options for llama-server. Thinking is off for small models, which often do not find an end.
     pub args: Vec<String>,
+    /// For models that would otherwise search the web for every message, even a greeting
+    pub checks_before_search: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

@@ -4,6 +4,7 @@
 //! same HPKE context plus a fresh random nonce, as in Oblivious HTTP (RFC 9458). The web app
 //! has its own implementation; testdata/e2ee-v1.json is checked by both.
 
+use crate::tools::ToolUse;
 use aes_gcm::{aead::Aead as _, Aes256Gcm, KeyInit, Nonce};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::prelude::*;
@@ -86,9 +87,12 @@ pub struct Envelope {
 }
 
 #[derive(Deserialize)]
-struct RequestBody {
+pub struct RequestBody {
     ts: i64,
-    messages: Vec<Value>,
+    pub messages: Vec<Value>,
+    /// Names of the tools that the model may use
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 /// A node's long-term key pair.
@@ -162,8 +166,8 @@ impl NodeIdentity {
         })
     }
 
-    /// Decrypts a request. Returns its chat messages and what is needed to encrypt the reply.
-    pub fn open_request(&self, envelope: &Envelope, now: i64) -> Result<(Vec<Value>, ReplySealer)> {
+    /// Decrypts a request. Returns its content and what is needed to encrypt the reply.
+    pub fn open_request(&self, envelope: &Envelope, now: i64) -> Result<(RequestBody, ReplySealer)> {
         let mut nonce = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut nonce);
         self.open_request_with_nonce(envelope, now, nonce)
@@ -176,7 +180,7 @@ impl NodeIdentity {
         envelope: &Envelope,
         now: i64,
         reply_nonce: [u8; 32],
-    ) -> Result<(Vec<Value>, ReplySealer)> {
+    ) -> Result<(RequestBody, ReplySealer)> {
         if envelope.v != PROTOCOL_VERSION {
             bail!("Unsupported encryption version. Please update yumed and reload the web app.");
         }
@@ -209,7 +213,7 @@ impl NodeIdentity {
         context
             .export(b"yume/e2ee/v1 reply", &mut secret)
             .map_err(|_| anyhow!("Could not derive the reply key"))?;
-        Ok((body.messages, ReplySealer::new(&secret, &enc, reply_nonce)?))
+        Ok((body, ReplySealer::new(&secret, &enc, reply_nonce)?))
     }
 
     fn reject_replay(&self, enc: &[u8], ts: i64, now: i64) -> Result<()> {
@@ -276,6 +280,10 @@ impl ReplySealer {
 
     pub fn text(&mut self, client_id: &str, text: &str) -> Result<Value> {
         self.seal(client_id, &json!({ "text": text }))
+    }
+
+    pub fn tool(&mut self, client_id: &str, tool: &ToolUse) -> Result<Value> {
+        self.seal(client_id, &json!({ "tool": tool }))
     }
 
     pub fn error(&mut self, client_id: &str, error: &str) -> Result<Value> {

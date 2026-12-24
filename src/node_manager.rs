@@ -297,6 +297,7 @@ impl NodeManager {
         manager.set_crash_sender(crash_tx).await;
         if let Some(model) = model_source.and_then(models::find) {
             *manager.model_args.lock().await = model.args;
+            manager.checks_before_search.store(model.checks_before_search, Ordering::SeqCst);
         }
         if let Err(e) = manager.start_llama_server(port).await {
             manager.stop_server().await;

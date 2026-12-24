@@ -1,3 +1,4 @@
+use crate::tools::{self, ToolUse, Tools};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -10,9 +11,53 @@ use tracing::{info, warn};
 
 const MODEL_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// A piece of a reply, in the order in which the user should see them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplyPart {
+    Text(String),
+    Tool(ToolUse),
+}
+
+/// What the model said in one go
+#[derive(Default)]
+struct Answer {
+    text: String,
+    reasoning: String,
+    calls: Vec<Value>,
+}
+
+impl Answer {
+    /// Calls arrive in pieces: first the name, then parts of the arguments.
+    fn add_call(&mut self, piece: &Value) {
+        let index = piece["index"].as_u64().unwrap_or(0) as usize;
+        // More calls at once than any tool needs are ignored
+        if index > self.calls.len() || index >= tools::MAX_USES {
+            return;
+        }
+        if index == self.calls.len() {
+            self.calls.push(json!({
+                "id": format!("call_{index}"), "type": "function", "function": { "name": "", "arguments": "" }
+            }));
+        }
+        let call = &mut self.calls[index];
+        if let Some(id) = piece["id"].as_str().filter(|id| !id.is_empty()) {
+            call["id"] = json!(id);
+        }
+        for field in ["name", "arguments"] {
+            if let Some(text) = piece["function"][field].as_str() {
+                let whole = format!("{}{text}", call["function"][field].as_str().unwrap_or_default());
+                call["function"][field] = json!(whole);
+            }
+        }
+    }
+}
+
 pub struct LlamaManager {
+    pub tools: Tools,
     /// Options that suit the model
     pub model_args: Mutex<Vec<String>>,
+    /// Whether to ask the model first if a message needs a search
+    pub checks_before_search: AtomicBool,
     pub work_dir: PathBuf,
     bin_path: PathBuf,
     model_path: PathBuf,
@@ -40,7 +85,9 @@ impl LlamaManager {
             .unwrap_or_else(|| work_dir.join("models").join("default-model.gguf"));
 
         Self {
+            tools: Tools::default(),
             model_args: Mutex::new(Vec::new()),
+            checks_before_search: AtomicBool::new(false),
             work_dir,
             bin_path,
             model_path,
@@ -314,13 +361,14 @@ impl LlamaManager {
         *self.active_port.lock().await
     }
 
-    pub async fn stream_inference<F, Fut>(&self, prompt: &str, messages: &[Value], on_token: F) -> Result<()>
+    /// `tools` are the names of the tools that the model may use.
+    pub async fn stream_inference<F, Fut>(&self, messages: Vec<Value>, tools: &[String], on_part: F) -> Result<()>
     where
-        F: FnMut(String) -> Fut,
+        F: FnMut(ReplyPart) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         if self.mock {
-            self.stream_mock_response(prompt, on_token).await
+            self.stream_mock_response(&messages, tools, on_part).await
         } else {
             let target_url = if let Some(ref custom_url) = self.local_api_url {
                 custom_url.clone()
@@ -330,36 +378,54 @@ impl LlamaManager {
                 return Err(anyhow!("llama-server engine is not active or has exited"));
             };
 
-            self.stream_local_api_response(&target_url, prompt, messages, on_token).await
+            self.stream_local_api_response(&target_url, messages, tools::definitions(tools), on_part).await
         }
     }
 
-    async fn stream_mock_response<F, Fut>(&self, prompt: &str, mut on_token: F) -> Result<()>
+    async fn stream_mock_response<F, Fut>(&self, messages: &[Value], tools: &[String], mut on_part: F) -> Result<()>
     where
-        F: FnMut(String) -> Fut,
+        F: FnMut(ReplyPart) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        let prompt = messages.last().and_then(|m| m["content"].as_str()).unwrap_or_default();
         let text = format!("Pong: {}", prompt);
+
+        // Shows how a tool looks in the web app, without using it
+        if let Some(query) = prompt.strip_prefix("search ").filter(|_| !tools::definitions(tools).is_empty()) {
+            let mut tool = ToolUse {
+                id: 0,
+                name: tools::WEB_SEARCH.into(),
+                input: query.into(),
+                done: false,
+                sources: Vec::new(),
+                error: None,
+            };
+            on_part(ReplyPart::Tool(tool.clone())).await?;
+            tool.done = true;
+            tool.sources = vec![tools::Source { title: "Example".into(), url: "https://example.com/".into() }];
+            on_part(ReplyPart::Tool(tool)).await?;
+        }
 
         let words: Vec<&str> = text.split(' ').collect();
         for (i, word) in words.iter().enumerate() {
             let chunk = format!("{}{}", word, if i < words.len() - 1 { " " } else { "" });
-            on_token(chunk).await?;
+            on_part(ReplyPart::Text(chunk)).await?;
             tokio::time::sleep(tokio::time::Duration::from_millis(35)).await;
         }
 
         Ok(())
     }
 
+    /// Lets the model answer, and use tools in between.
     async fn stream_local_api_response<F, Fut>(
         &self,
         base_url: &str,
-        prompt: &str,
-        messages: &[Value],
-        mut on_token: F,
+        mut messages: Vec<Value>,
+        mut tools: Vec<Value>,
+        mut on_part: F,
     ) -> Result<()>
     where
-        F: FnMut(String) -> Fut,
+        F: FnMut(ReplyPart) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         let endpoint = if base_url.ends_with("/chat/completions") {
@@ -367,26 +433,93 @@ impl LlamaManager {
         } else {
             format!("{}/v1/chat/completions", base_url.trim_end_matches('/'))
         };
+        if !tools.is_empty() && self.checks_before_search.load(Ordering::SeqCst) {
+            // If this fails, the model can still decide to search
+            if self.complete(&endpoint, &tools::search_check(&messages)).await.is_ok_and(|a| a.trim() == "no") {
+                tools.clear();
+            }
+        }
+        if !tools.is_empty() {
+            tools::add_instructions(&mut messages);
+        }
 
-        let req_messages = if !messages.is_empty() {
-            messages.to_vec()
-        } else {
-            vec![json!({ "role": "user", "content": prompt })]
-        };
+        let asked = messages.len();
+        let mut results = Vec::new();
+        let mut uses = 0;
+        loop {
+            if uses >= tools::MAX_USES {
+                tools.clear();
+                tools::ask_for_answer(&mut messages, asked, &results);
+            }
+            let mut payload = json!({ "model": "local-model", "messages": messages, "stream": true });
+            if !tools.is_empty() {
+                payload["tools"] = json!(tools);
+            }
+            let answer = self.stream_completion(&endpoint, &payload, &mut on_part).await?;
+            if answer.calls.is_empty() || tools.is_empty() {
+                return Ok(());
+            }
 
-        let payload = json!({
-            "model": "local-model",
-            "messages": req_messages,
-            "stream": true
-        });
+            let mut message = json!({ "role": "assistant", "content": answer.text, "tool_calls": answer.calls });
+            if !answer.reasoning.is_empty() {
+                message["reasoning_content"] = json!(answer.reasoning);
+            }
+            messages.push(message);
+            for call in &answer.calls {
+                if uses >= tools::MAX_USES {
+                    break;
+                }
+                let name = call["function"]["name"].as_str().unwrap_or_default();
+                let arguments = call["function"]["arguments"].as_str().unwrap_or_default();
+                let arguments: Value = serde_json::from_str(arguments).unwrap_or_default();
+                let mut tool_use = ToolUse {
+                    id: uses,
+                    name: name.to_string(),
+                    input: tools::input(&arguments),
+                    done: false,
+                    sources: Vec::new(),
+                    error: None,
+                };
+                uses += 1;
+                on_part(ReplyPart::Tool(tool_use.clone())).await?;
 
+                let content = match self.tools.run(name, &arguments).await {
+                    Ok(output) => {
+                        tool_use.sources = output.sources;
+                        output.text
+                    }
+                    Err(e) => {
+                        tool_use.error = Some(e.to_string());
+                        format!("This did not work: {e}. Tell the user if you cannot answer reliably without it.")
+                    }
+                };
+                tool_use.done = true;
+                on_part(ReplyPart::Tool(tool_use)).await?;
+                results.push(content.clone());
+                messages.push(json!({ "role": "tool", "tool_call_id": call["id"], "content": content }));
+            }
+        }
+    }
+
+    /// Returns a short answer in one piece.
+    async fn complete(&self, endpoint: &str, payload: &Value) -> Result<String> {
+        let response = self.http_client.post(endpoint).json(payload).send().await?.error_for_status()?;
+        let answer: Value = response.json().await?;
+        Ok(answer["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string())
+    }
+
+    async fn stream_completion<F, Fut>(&self, endpoint: &str, payload: &Value, on_part: &mut F) -> Result<Answer>
+    where
+        F: FnMut(ReplyPart) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let mut attempts = 0;
         let max_attempts = 10;
         let mut response = None;
 
         while attempts < max_attempts {
             attempts += 1;
-            match self.http_client.post(&endpoint).json(&payload).send().await {
+            match self.http_client.post(endpoint).json(payload).send().await {
                 Ok(res) => {
                     if res.status().is_success() {
                         response = Some(res);
@@ -414,6 +547,7 @@ impl LlamaManager {
 
         // Network packets can end anywhere, even inside a character, so only whole lines are read
         let mut buffer: Vec<u8> = Vec::new();
+        let mut answer = Answer::default();
         while let Some(item) = stream.next().await {
             let bytes = item.map_err(|e| anyhow!("Error streaming response: {}", e))?;
             buffer.extend_from_slice(&bytes);
@@ -423,21 +557,29 @@ impl LlamaManager {
                 let line = String::from_utf8_lossy(&line);
                 let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else { continue };
                 if data == "[DONE]" {
-                    return Ok(());
+                    return Ok(answer);
                 }
                 let Ok(parsed) = serde_json::from_str::<Value>(data) else { continue };
                 if let Some(message) = parsed["error"]["message"].as_str() {
                     return Err(anyhow!("{}", message));
                 }
-                if let Some(token) = parsed["choices"][0]["delta"]["content"].as_str() {
+                let delta = &parsed["choices"][0]["delta"];
+                if let Some(text) = delta["reasoning_content"].as_str() {
+                    answer.reasoning.push_str(text);
+                }
+                for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                    answer.add_call(call);
+                }
+                if let Some(token) = delta["content"].as_str() {
                     if !token.is_empty() {
-                        on_token(token.to_string()).await?;
+                        answer.text.push_str(token);
+                        on_part(ReplyPart::Text(token.to_string())).await?;
                     }
                 }
             }
         }
 
-        Ok(())
+        Ok(answer)
     }
 }
 

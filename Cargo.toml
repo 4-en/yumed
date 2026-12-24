@@ -1,6 +1,6 @@
 [package]
 name = "yumed"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 authors = ["yume.host Team"]
 description = "Runs local AI models on your machine and connects them, end-to-end encrypted, to yume.host"

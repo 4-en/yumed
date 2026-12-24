@@ -8,5 +8,6 @@ pub mod local_server;
 pub mod models;
 pub mod node_manager;
 pub mod relay_client;
+pub mod tools;
 
 pub const DEFAULT_RELAY_URL: &str = "wss://api.yume.host";

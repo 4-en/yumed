@@ -1,5 +1,5 @@
 use crate::e2ee::{unix_now, Envelope, NodeIdentity};
-use crate::llama_manager::LlamaManager;
+use crate::llama_manager::{LlamaManager, ReplyPart};
 use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -150,7 +150,7 @@ impl RelayClient {
             .ok_or_else(|| anyhow!("This node only accepts encrypted requests."))
             .and_then(|e| Ok(serde_json::from_value::<Envelope>(e.clone())?))
             .and_then(|envelope| identity.open_request(&envelope, unix_now()));
-        let (messages, mut reply) = match opened {
+        let (request, mut reply) = match opened {
             Ok(opened) => opened,
             Err(e) => {
                 warn!("Rejected a request: {}", e);
@@ -162,26 +162,20 @@ impl RelayClient {
             }
         };
 
-        let prompt = messages
-            .last()
-            .and_then(|m| m.get("content"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
         info!(
-            "Processing inference request for client {} (Prompt len: {} chars)",
+            "Processing inference request for client {} ({} messages)",
             client_id,
-            prompt.len()
+            request.messages.len()
         );
 
-        let (token_tx, mut token_rx) = mpsc::channel::<String>(256);
+        let (token_tx, mut token_rx) = mpsc::channel::<ReplyPart>(256);
         let inference = async move {
             llama_manager
-                .stream_inference(&prompt, &messages, |token| {
+                .stream_inference(request.messages, &request.tools, |part| {
                     let token_tx = token_tx.clone();
                     async move {
                         token_tx
-                            .send(token)
+                            .send(part)
                             .await
                             .map_err(|_| anyhow!("The connection to the relay was lost"))
                     }
@@ -195,7 +189,19 @@ impl RelayClient {
             let result = loop {
                 tokio::select! {
                     token = token_rx.recv() => match token {
-                        Some(token) => pending.push_str(&token),
+                        Some(ReplyPart::Text(text)) => pending.push_str(&text),
+                        Some(ReplyPart::Tool(tool)) => {
+                            let text = std::mem::take(&mut pending);
+                            let sent = async {
+                                if !text.is_empty() {
+                                    send(reply.text(&client_id, &text)?).await?;
+                                }
+                                send(reply.tool(&client_id, &tool)?).await
+                            };
+                            if let Err(e) = sent.await {
+                                break Err(e);
+                            }
+                        }
                         None => break Ok(()),
                     },
                     _ = ticks.tick(), if !pending.is_empty() => {

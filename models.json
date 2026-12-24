@@ -10,7 +10,8 @@
     "args": [
       "--reasoning",
       "off"
-    ]
+    ],
+    "checks_before_search": true
   },
   {
     "id": "lfm3-1.7b",
@@ -29,7 +30,8 @@
       "50",
       "--repeat-penalty",
       "1.1"
-    ]
+    ],
+    "checks_before_search": true
   },
   {
     "id": "qwen3.5-4b",
@@ -42,7 +44,8 @@
     "args": [
       "--reasoning",
       "off"
-    ]
+    ],
+    "checks_before_search": false
   },
   {
     "id": "qwen3.5-9b",
@@ -55,7 +58,8 @@
     "args": [
       "--reasoning",
       "off"
-    ]
+    ],
+    "checks_before_search": false
   },
   {
     "id": "gemma-4-12b",
@@ -68,7 +72,8 @@
     "args": [
       "--reasoning",
       "off"
-    ]
+    ],
+    "checks_before_search": false
   },
   {
     "id": "gpt-oss-20b",
@@ -78,7 +83,8 @@
     "download_gb": 12.1,
     "memory_gb": 14,
     "license": "Apache-2.0",
-    "args": []
+    "args": [],
+    "checks_before_search": false
   },
   {
     "id": "qwen3.8-27b",
@@ -88,6 +94,7 @@
     "download_gb": 16.6,
     "memory_gb": 20,
     "license": "Apache-2.0",
-    "args": []
+    "args": [],
+    "checks_before_search": false
   }
 ]

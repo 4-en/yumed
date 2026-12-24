@@ -34,8 +34,9 @@ fn matches_shared_vectors() {
     assert_eq!(node.pairing_proof(secret).unwrap(), v["key_proof"]);
 
     let nonce = decode(v["reply"]["nonce"].as_str().unwrap()).unwrap().try_into().unwrap();
-    let (messages, mut reply) = node.open_request_with_nonce(&envelope, now, nonce).unwrap();
-    assert_eq!(Value::from(messages), v["request"]["messages"]);
+    let (request, mut reply) = node.open_request_with_nonce(&envelope, now, nonce).unwrap();
+    assert_eq!(Value::from(request.messages), v["request"]["messages"]);
+    assert!(request.tools.is_empty());
 
     let parts = v["reply"]["parts"].as_array().unwrap();
     let sealed = [

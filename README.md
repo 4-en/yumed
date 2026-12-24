@@ -49,6 +49,12 @@ NVIDIA cards and Apple Silicon are used automatically. For NVIDIA you only need 
 
 Keep the connect command private: it contains the secrets of your node.
 
+## Tools
+
+Models can use tools while they answer, if the web app allows it for the chat. For now there is one:
+
+- **Web search** sends the search words to [Exa](https://exa.ai), from this computer and without an account. Exa may keep the words and use them to improve its services. Its free access is limited; for heavier use, set your own key in `EXA_API_KEY`. yumed passes the results to the model and does not open the pages itself.
+
 ## Encryption
 
 The relay passes messages on but cannot read them. It does see which account uses which node, when, and roughly how much is sent. Whoever runs a node can read what is sent to it.
