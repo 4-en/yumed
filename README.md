@@ -12,19 +12,21 @@ You need [Rust](https://rustup.rs) and a C compiler (`build-essential` on Debian
 cargo install --locked --git https://github.com/4-en/yumed
 ```
 
-Run the same command again to update, then restart `yumed`. So far it has only been tested on Linux.
+To update, run the same command again, then `yumed --stop` and `yumed`. It is mainly tested on Linux; on macOS and Windows, only automated tests have run so far.
 
 ## Use
 
-1. Start the daemon and leave it running:
+1. Start the daemon:
 
    ```bash
    yumed
    ```
 
-2. Add a node on [yume.host](https://yume.host) and click **Connect in Daemon**. For a different computer, copy the `yumed --connect ...` command from the node page and run it there.
+   The first time, it asks whether to start automatically with your computer. Say yes if you want to reach your models from other devices. A computer that is asleep cannot be reached, so also check its energy settings.
 
-The first start downloads [llama.cpp](https://github.com/ggml-org/llama.cpp) and the model, which can take several minutes. Nodes start again on their own the next time you run `yumed`.
+2. Open the Nodes page on [yume.host](https://yume.host) on the same computer. It suggests a model that suits your hardware. Click **Set up**. For a different computer, click **Add Node** and run the `yumed --connect ...` command from the node page there. With the model set to "Automatic", `yumed` chooses one itself.
+
+The first start downloads [llama.cpp](https://github.com/ggml-org/llama.cpp) and the model, which can take several minutes. On Linux, the llama.cpp download needs Ubuntu 22.04 or newer (24.04 on ARM) or a similarly recent system. On older ones `yumed` compiles it, which needs git, CMake and a C++ compiler. Nodes start again on their own the next time you run `yumed`.
 
 | Command | |
 | --- | --- |
@@ -33,14 +35,16 @@ The first start downloads [llama.cpp](https://github.com/ggml-org/llama.cpp) and
 | `yumed --start <node-id>` | Start a stopped node |
 | `yumed --disconnect <node-id>` | Remove a node |
 | `yumed --local-url <url>` | Use a running OpenAI-compatible server, such as Ollama, instead of llama.cpp |
+| `yumed --autostart on` | Start in the background with this computer, or `off` to stop doing that |
 | `yumed --help` | Show all options |
 
-NVIDIA cards and Apple Silicon are used automatically. AMD cards are not detected yet, so models run on the CPU there.
+NVIDIA cards and Apple Silicon are used automatically. For NVIDIA you only need the driver: the CUDA libraries (about 400 MB) are downloaded if they are missing. AMD cards are not detected yet, so models run on the CPU there.
 
 ## What it does on your computer
 
-- Everything is stored in `~/.yume`: settings, node keys, llama.cpp and models. To uninstall, delete that folder and run `cargo uninstall yumed`.
+- Everything is stored in `~/.yume`: settings, node keys, llama.cpp and models. To uninstall, run `yumed --autostart off` and `yumed --stop`, delete that folder and run `cargo uninstall yumed`.
 - It connects to the relay (`wss://api.yume.host`, or another one set with `--relay`) and downloads llama.cpp from GitHub and models from the address you choose, usually Hugging Face.
+- If you allow it to start automatically, it adds a systemd user service (Linux), a launch agent (macOS) or an entry under `Run` in your part of the registry (Windows).
 - It listens on `127.0.0.1:24848`, so that the web app and the commands above can control it. Browsers may only do so from `https://yume.host` and addresses you add with `--allow-origin`. Other programs on your computer can control it too. Don't use `--host 0.0.0.0` in a network you don't trust.
 
 Keep the connect command private: it contains the secrets of your node.

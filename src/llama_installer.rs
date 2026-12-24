@@ -8,8 +8,11 @@ use tracing::{info, warn};
 pub struct LlamaInstaller;
 
 impl LlamaInstaller {
-    pub const DEFAULT_RELEASE_TAG: &'static str = "b10977";
-    pub const MIN_SUPPORTED_BUILD: u32 = 5100;
+    pub const DEFAULT_RELEASE_TAG: &'static str = "b13368";
+    /// The first one that runs all suggested models (LFM3 is the newest)
+    pub const MIN_SUPPORTED_BUILD: u32 = 11960;
+    /// Remembers where the CUDA libraries for the installed build can be downloaded
+    const CUDA_RUNTIME_FILE: &'static str = "cuda-runtime.url";
 
     /// Ensures that llama.cpp server binary is available.
     /// Resolution strategy:
@@ -19,6 +22,97 @@ impl LlamaInstaller {
     /// 4. Attempt to download a pre-built binary release matching the current OS and hardware.
     /// 5. Build from source using CMake (with fallback to make).
     pub async fn ensure_installed(work_dir: &Path) -> Result<PathBuf> {
+        let binary = Self::find_or_install(work_dir).await?;
+        if let Err(e) = Self::ensure_cuda_runtime(work_dir, &binary).await {
+            warn!("Models will run on the CPU, because the NVIDIA card could not be set up: {:#}", e);
+        }
+        Ok(binary)
+    }
+
+    /// The CUDA builds of llama.cpp need libraries that only come with the CUDA toolkit. Without
+    /// them it silently uses the CPU, so they are downloaded if the card is not found.
+    async fn ensure_cuda_runtime(work_dir: &Path, binary: &Path) -> Result<()> {
+        let bin_dir = work_dir.join("bin");
+        // Only exists if a CUDA build was downloaded
+        let Ok(url) = std::fs::read_to_string(bin_dir.join(Self::CUDA_RUNTIME_FILE)) else {
+            return Ok(());
+        };
+        if Self::finds_cuda_card(binary) {
+            return Ok(());
+        }
+
+        info!("Downloading the CUDA libraries for your NVIDIA card (about 400 MB)...");
+        let unpacked = bin_dir.join("cuda-runtime");
+        let _ = std::fs::remove_dir_all(&unpacked);
+        std::fs::create_dir_all(&unpacked)?;
+        let archive = bin_dir.join(if url.ends_with(".zip") { "cuda-runtime.zip" } else { "cuda-runtime.tar.gz" });
+        let result = async {
+            Downloader::new().download_file(&url, &archive).await?;
+            Self::extract_archive(&archive, &unpacked)?;
+            Self::move_files(&unpacked, &bin_dir)
+        }
+        .await;
+        let _ = std::fs::remove_file(&archive);
+        let _ = std::fs::remove_dir_all(&unpacked);
+        result?;
+
+        if !Self::finds_cuda_card(binary) {
+            return Err(anyhow!("llama.cpp does not find it. Updating the NVIDIA driver may help"));
+        }
+        info!("The NVIDIA card is ready.");
+        Ok(())
+    }
+
+    fn finds_cuda_card(binary: &Path) -> bool {
+        Command::new(binary)
+            .arg("--list-devices")
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("CUDA0") || String::from_utf8_lossy(&out.stderr).contains("CUDA0"))
+    }
+
+    /// Moves all files in `from` and its subfolders directly into `to`.
+    fn move_files(from: &Path, to: &Path) -> Result<()> {
+        for entry in std::fs::read_dir(from)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                Self::move_files(&path, to)?;
+            } else if let Some(name) = path.file_name() {
+                std::fs::rename(&path, to.join(name))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The address of the CUDA libraries that belong to a CUDA build of llama.cpp.
+    pub fn cuda_runtime_url(build_url: &str) -> Option<String> {
+        let (folder, file) = build_url.rsplit_once('/')?;
+        if !file.contains("-cuda-") {
+            return None;
+        }
+        // The names for Windows do not contain the version of llama.cpp
+        Some(match file.find("-bin-win-") {
+            Some(i) => format!("{folder}/cudart-llama{}", &file[i..]),
+            None => format!("{folder}/cudart-{file}"),
+        })
+    }
+
+    /// The newest CUDA version that the driver supports, from the output of nvidia-smi.
+    pub fn driver_cuda_major(nvidia_smi: &str) -> Option<u32> {
+        let after = nvidia_smi.split("CUDA").nth(1)?.split("Version:").nth(1)?;
+        after.trim_start().split('.').next()?.parse().ok()
+    }
+
+    /// Unknown versions count as current ones.
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+    fn driver_supports_cuda_13() -> bool {
+        Command::new("nvidia-smi")
+            .output()
+            .ok()
+            .and_then(|out| Self::driver_cuda_major(&String::from_utf8_lossy(&out.stdout)))
+            .is_none_or(|major| major >= 13)
+    }
+
+    async fn find_or_install(work_dir: &Path) -> Result<PathBuf> {
         let bin_dir = work_dir.join("bin");
         std::fs::create_dir_all(&bin_dir)
             .with_context(|| format!("Failed to create directory: {}", bin_dir.display()))?;
@@ -134,7 +228,10 @@ impl LlamaInstaller {
         }
 
         // 5. Build from source using CMake (or fallback to make)
-        Self::build_from_source(work_dir, &target_binary).await
+        Self::build_from_source(work_dir, &target_binary).await.context(
+            "llama.cpp could not be downloaded for this system or does not run on it, and building it failed. \
+             Building needs git, CMake and a C++ compiler",
+        )
     }
 
     pub fn get_binary_build_number(binary_path: &Path) -> Option<u32> {
@@ -194,11 +291,13 @@ impl LlamaInstaller {
             {
                 let hw = HardwareBackend::detect();
                 if hw == HardwareBackend::Cuda {
-                    // Try CUDA 13.3 first (Ubuntu), then CUDA 12.8, then CPU fallback
-                    urls.push(format!(
-                        "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-ubuntu-cuda-13.3-x64.tar.gz",
-                        tag, tag
-                    ));
+                    // CUDA 13 needs a recent driver; the CPU build is the fallback
+                    if Self::driver_supports_cuda_13() {
+                        urls.push(format!(
+                            "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                            tag, tag
+                        ));
+                    }
                     urls.push(format!(
                         "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-ubuntu-cuda-12.8-x64.tar.gz",
                         tag, tag
@@ -242,10 +341,12 @@ impl LlamaInstaller {
             {
                 let hw = HardwareBackend::detect();
                 if hw == HardwareBackend::Cuda {
-                    urls.push(format!(
-                        "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-win-cuda-13.4-x64.zip",
-                        tag, tag
-                    ));
+                    if Self::driver_supports_cuda_13() {
+                        urls.push(format!(
+                            "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-win-cuda-13.5-x64.zip",
+                            tag, tag
+                        ));
+                    }
                     urls.push(format!(
                         "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-win-cuda-12.4-x64.zip",
                         tag, tag
@@ -274,6 +375,7 @@ impl LlamaInstaller {
         let mut download_ok = false;
         let mut last_err = None;
         let mut chosen_archive = bin_dir.join("llama_release.tar.gz");
+        let mut cuda_runtime = None;
 
         for url in urls {
             let is_tar = url.ends_with(".tar.gz") || url.ends_with(".tgz");
@@ -284,10 +386,11 @@ impl LlamaInstaller {
             };
 
             info!("Attempting to download pre-built llama.cpp archive from: {}", url);
-            match downloader.download_file(&url, &chosen_archive, None).await {
+            match downloader.download_file(&url, &chosen_archive).await {
                 Ok(_) => {
                     info!("Successfully downloaded archive from {}", url);
                     download_ok = true;
+                    cuda_runtime = Self::cuda_runtime_url(&url);
                     break;
                 }
                 Err(e) => {
@@ -314,12 +417,20 @@ impl LlamaInstaller {
             return Err(anyhow!("Failed to extract downloaded archive"));
         }
 
+        let runtime_file = bin_dir.join(Self::CUDA_RUNTIME_FILE);
+        match cuda_runtime {
+            Some(url) => std::fs::write(&runtime_file, url)?,
+            None => {
+                let _ = std::fs::remove_file(&runtime_file);
+            }
+        }
+
         #[cfg(windows)]
         let exe_name = "llama-server.exe";
         #[cfg(not(windows))]
         let exe_name = "llama-server";
 
-        // If files were unpacked into a subdirectory (e.g. llama-b10977/), move all files
+        // If files were unpacked into a subdirectory (e.g. llama-b13368/), move all files
         // (including all .so / .dll / .dylib libraries) up into bin_dir, replacing existing binaries
         if let Ok(entries) = std::fs::read_dir(&bin_dir) {
             for entry in entries.flatten() {
@@ -362,7 +473,11 @@ impl LlamaInstaller {
                     ));
                 }
             }
-            return Ok(target_binary.to_path_buf());
+            // For example because the C library of this system is too old. Its libraries must
+            // not get mixed with the ones from a source build.
+            std::fs::remove_dir_all(&bin_dir)?;
+            std::fs::create_dir_all(&bin_dir)?;
+            return Err(anyhow!("The downloaded llama.cpp does not run on this system"));
         }
 
         Err(anyhow!(

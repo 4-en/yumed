@@ -1,6 +1,6 @@
 [package]
 name = "yumed"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["yume.host Team"]
 description = "Runs local AI models on your machine and connects them, end-to-end encrypted, to yume.host"
@@ -37,6 +37,7 @@ hpke = { version = "0.15", default-features = false, features = ["alloc", "aes",
 hkdf = "0.12"
 hmac = "0.12"
 aes-gcm = "0.10"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 use tracing::info;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,4 +31,66 @@ impl HardwareBackend {
             HardwareBackend::Cpu
         }
     }
+}
+
+/// What matters for choosing a model.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct System {
+    /// Only graphics cards that yumed can use
+    pub gpu: Option<String>,
+    pub gpu_memory_gb: Option<f64>,
+    pub ram_gb: f64,
+    pub free_disk_gb: Option<f64>,
+}
+
+const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// The names and total memory of all cards, from
+/// nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits
+pub fn parse_nvidia_smi(text: &str) -> Option<(String, f64)> {
+    let cards: Vec<(&str, f64)> = text
+        .lines()
+        .filter_map(|line| line.rsplit_once(','))
+        .filter_map(|(name, mib)| Some((name.trim(), mib.trim().parse::<f64>().ok()?)))
+        .collect();
+    let (first, _) = cards.first()?;
+    let name = if cards.len() == 1 { first.to_string() } else { format!("{} x {first}", cards.len()) };
+    // llama.cpp spreads a model over all cards
+    Some((name, cards.iter().map(|(_, mib)| mib / 1024.0).sum()))
+}
+
+impl System {
+    pub fn detect(work_dir: &Path) -> Self {
+        let ram_gb = sysinfo::System::new().map_or(0.0, |mut system| {
+            system.refresh_memory();
+            system.total_memory() as f64 / GB
+        });
+
+        let gpu = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            // The memory is shared, and macOS lets the graphics part use about two thirds of it
+            Some(("Apple Silicon".to_string(), ram_gb * 0.67))
+        } else {
+            std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+                .output()
+                .ok()
+                .and_then(|out| parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout)))
+        };
+        let (gpu, gpu_memory_gb) = gpu.unzip();
+        Self { gpu, gpu_memory_gb, ram_gb, free_disk_gb: free_disk_bytes(work_dir).map(|b| b as f64 / GB) }
+    }
+}
+
+/// Free space on the disk that contains `path`.
+pub fn free_disk_bytes(path: &Path) -> Option<u64> {
+    let path = std::fs::canonicalize(path).ok()?;
+    // On Windows, canonical paths start with \\?\
+    let text = path.to_string_lossy();
+    let path = Path::new(text.strip_prefix(r"\\?\").unwrap_or(&text));
+    sysinfo::Disks::new_with_refreshed_list()
+        .ok()?
+        .iter()
+        .filter(|disk| path.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().components().count())
+        .map(|disk| disk.available_space())
 }

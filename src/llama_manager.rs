@@ -1,4 +1,3 @@
-use crate::hardware::HardwareBackend;
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -12,6 +11,8 @@ use tracing::{info, warn};
 const MODEL_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub struct LlamaManager {
+    /// Options that suit the model
+    pub model_args: Mutex<Vec<String>>,
     pub work_dir: PathBuf,
     bin_path: PathBuf,
     model_path: PathBuf,
@@ -39,6 +40,7 @@ impl LlamaManager {
             .unwrap_or_else(|| work_dir.join("models").join("default-model.gguf"));
 
         Self {
+            model_args: Mutex::new(Vec::new()),
             work_dir,
             bin_path,
             model_path,
@@ -99,11 +101,10 @@ impl LlamaManager {
             cmd.env("LD_LIBRARY_PATH", format!("{}:{}", parent.display(), cur_ld));
         }
 
-        let hw = HardwareBackend::detect();
-        if hw == HardwareBackend::Cuda || hw == HardwareBackend::Metal || hw == HardwareBackend::Vulkan {
-            info!("Enabling GPU layer offloading (-ngl 99) for {:?}", hw);
-            cmd.arg("-ngl").arg("99");
-        }
+        // Enough for long conversations. The full size of current models would fill the whole
+        // graphics memory. llama.cpp itself decides how much of the model fits on the card.
+        cmd.arg("--ctx-size").arg("32768");
+        cmd.args(self.model_args.lock().await.iter());
 
         let is_verbose = std::env::var("YUME_LLAMA_VERBOSE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

@@ -6,10 +6,11 @@ use std::sync::Arc;
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
+use yume_engine::autostart::Autostart;
 use yume_engine::local_server::{
     self, ConnectPayload, LocalDaemonClient, DEFAULT_LOCAL_PORT,
 };
-use yume_engine::node_manager::NodeManager;
+use yume_engine::node_manager::{NodeManager, RETRY_DELAY};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -80,6 +81,118 @@ struct Args {
     /// Enable verbose logging for llama.cpp sidecar process
     #[arg(long, env = "YUME_LLAMA_VERBOSE")]
     verbose_llama: bool,
+
+    /// Start yumed in the background together with this computer
+    #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+    autostart: Option<bool>,
+
+    /// Set when the system starts yumed
+    #[arg(long, hide = true)]
+    service: bool,
+}
+
+fn parse_on_off(value: &str) -> Result<bool, String> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("expected on or off".to_string()),
+    }
+}
+
+impl Args {
+    /// The options that a yumed in the background needs to behave like this one.
+    fn for_service(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut add = |name: &str, value: String| args.extend([name.to_string(), value]);
+        if self.relay != yume_engine::DEFAULT_RELAY_URL {
+            add("--relay", self.relay.clone());
+        }
+        if self.port != DEFAULT_LOCAL_PORT {
+            add("--port", self.port.to_string());
+        }
+        if self.host != "127.0.0.1" {
+            add("--host", self.host.clone());
+        }
+        if let Some(url) = &self.local_url {
+            add("--local-url", url.clone());
+        }
+        if let Some(dir) = &self.work_dir {
+            let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.clone());
+            add("--work-dir", dir.to_string_lossy().into_owned());
+        }
+        for origin in &self.allowed_origins {
+            add("--allow-origin", origin.clone());
+        }
+        if self.mock {
+            args.push("--mock".to_string());
+        }
+        args
+    }
+}
+
+/// Asks once whether yumed should start automatically. No terminal means no question.
+fn ask_autostart(work_dir: &std::path::Path) -> bool {
+    use std::io::{IsTerminal, Write};
+    let path = work_dir.join("config.json");
+    let mut config = NodeManager::load_config_file(&path);
+    if config.autostart_asked || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return false;
+    }
+    println!("yumed has to be running so that you can reach your models from other devices.");
+    print!("Start it automatically in the background with this computer? [Y/n] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    if !matches!(std::io::stdin().read_line(&mut answer), Ok(n) if n > 0) {
+        return false;
+    }
+    config.autostart_asked = true;
+    let _ = NodeManager::save_config_file(&path, &config);
+    let yes = !answer.trim().to_lowercase().starts_with('n');
+    if !yes {
+        println!("OK. You can change this later with: yumed --autostart on");
+    }
+    yes
+}
+
+/// Starts yumed in the background and waits until it answers.
+async fn start_in_background(autostart: &Autostart, client: &LocalDaemonClient) -> anyhow::Result<()> {
+    autostart.start_now()?;
+    for _ in 0..40 {
+        if client.is_running().await {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    anyhow::bail!("yumed was started in the background, but does not answer")
+}
+
+const WEBSITE: &str = "https://yume.host/dashboard";
+
+/// Opens the website, unless this computer is used remotely or has no screen.
+fn open_website() {
+    let remote = std::env::var_os("SSH_CONNECTION").is_some();
+    let no_screen = cfg!(target_os = "linux")
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none();
+    println!("Next: add a node at {WEBSITE}");
+    if remote || no_screen {
+        println!("There, copy the launch command of the node and run it on this computer.");
+        return;
+    }
+    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else if cfg!(windows) {
+        ("explorer", &[])
+    } else {
+        ("xdg-open", &[])
+    };
+    let _ = std::process::Command::new(program)
+        .args(args)
+        .arg(WEBSITE)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -104,13 +217,72 @@ async fn main() -> anyhow::Result<()> {
     if args.verbose_llama {
         std::env::set_var("YUME_LLAMA_VERBOSE", "1");
     }
-    let work_dir = args.work_dir.unwrap_or_else(local_server::get_default_work_dir);
+    let autostart = Autostart::new(args.for_service())?;
+    let work_dir = args.work_dir.clone().unwrap_or_else(local_server::get_default_work_dir);
     std::fs::create_dir_all(&work_dir)?;
 
     let http_client = LocalDaemonClient::new(args.port);
 
+    let mut running = http_client.is_running().await;
+
+    if let Some(on) = args.autostart {
+        let path = work_dir.join("config.json");
+        let mut config = NodeManager::load_config_file(&path);
+        config.autostart_asked = true;
+        NodeManager::save_config_file(&path, &config)?;
+        if on {
+            let note = autostart.enable()?;
+            println!("✓ yumed now starts automatically. {}", note.unwrap_or_default());
+            if !running {
+                start_in_background(&autostart, &http_client).await?;
+                println!("✓ yumed is running in the background. Stop it with: yumed --stop");
+            }
+        } else {
+            autostart.disable()?;
+            println!("✓ yumed no longer starts automatically.");
+        }
+        return Ok(());
+    }
+
+    // Starting yumed by hand: in the background if it is set up that way, otherwise here
+    let starts_daemon = !args.service && !args.list && args.stop.is_none() && args.disconnect.is_none();
+    if !running && starts_daemon {
+        let first_run = !NodeManager::load_config_file(&work_dir.join("config.json")).autostart_asked;
+        let interactive = {
+            use std::io::IsTerminal;
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+        };
+        let mut background = interactive && autostart.is_enabled();
+        if !background && ask_autostart(&work_dir) {
+            match autostart.enable() {
+                Ok(note) => {
+                    background = true;
+                    if let Some(note) = note {
+                        println!("{note}");
+                    }
+                }
+                Err(e) => println!("That did not work: {e:#}\nyumed runs here instead. Keep this window open."),
+            }
+        }
+        if background {
+            match start_in_background(&autostart, &http_client).await {
+                Ok(()) => {
+                    running = true;
+                    println!("✓ yumed is running in the background. You can close this window.");
+                }
+                Err(e) => println!("{e:#}\nyumed runs here instead. Keep this window open."),
+            }
+        }
+        if first_run && interactive && args.connect.is_none() && args.start.is_none() {
+            open_website();
+            if running {
+                return Ok(());
+            }
+        }
+    }
+
     // 1. Try connecting to existing daemon via HTTP loopback socket
-    if http_client.is_running().await {
+    if running {
         // A daemon instance is ALREADY running! Forward the request to it.
         if let Some(ref stop_val) = args.stop {
             let target_node = stop_val.trim();
@@ -276,6 +448,7 @@ async fn main() -> anyhow::Result<()> {
     let is_mock = args.mock;
     let mut node_manager = NodeManager::new(work_dir.clone(), is_mock, args.local_url);
     node_manager.set_default_relay_url(Some(args.relay.clone()));
+    node_manager.autostart = Some(autostart);
     let node_manager = Arc::new(node_manager);
 
     // Auto-resume saved node connections from config.json (only enabled nodes)
@@ -284,6 +457,7 @@ async fn main() -> anyhow::Result<()> {
         if let Err(e) = mgr_for_resume.load_and_resume_config().await {
             warn!("Error loading saved node config: {}", e);
         }
+        mgr_for_resume.supervise(RETRY_DELAY).await;
     });
 
     // If --start <node_id> was passed, explicitly start that node

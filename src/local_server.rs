@@ -1,3 +1,6 @@
+use crate::downloader::{progress, Progress};
+use crate::hardware::System;
+use crate::models::{self, Fit, Model};
 use crate::node_manager::NodeManager;
 use anyhow::{anyhow, Result};
 use axum::{
@@ -85,6 +88,12 @@ pub struct NodesResponse {
     pub status: String,
     pub nodes: Vec<String>,
     pub details: Vec<ConfiguredNodeSummary>,
+    /// What a node that is starting waits for
+    #[serde(default)]
+    pub download: Option<Progress>,
+    /// Whether a node is being started or stopped
+    #[serde(default)]
+    pub busy: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -95,11 +104,12 @@ pub struct HealthResponse {
 }
 
 pub fn get_default_work_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".yume")
-    } else {
-        PathBuf::from(".yume")
-    }
+    // Windows normally only sets USERPROFILE
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|home| !home.is_empty()))
+        .map(|home| PathBuf::from(home).join(".yume"))
+        .unwrap_or_else(|| PathBuf::from(".yume"))
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +198,8 @@ pub fn build_router(node_manager: Arc<NodeManager>, extra_origins: &[String]) ->
         .route("/api/stop", post(handle_stop))
         .route("/api/nodes/stop", post(handle_stop))
         .route("/api/disconnect", post(handle_disconnect))
+        .route("/api/system", get(handle_system))
+        .route("/api/autostart", get(handle_get_autostart).post(handle_set_autostart))
         .layer(cors)
         // Added last so it runs first, including for CORS preflights
         .layer(middleware::from_fn_with_state(Arc::new(allowed), guard_request))
@@ -230,14 +242,22 @@ async fn handle_list_nodes(State(mgr): State<Arc<NodeManager>>) -> Json<NodesRes
         status: "ok".to_string(),
         nodes: running_nodes,
         details,
+        download: progress(),
+        busy: mgr.is_busy(),
     })
+}
+
+/// Runs `work` to its end, even if the browser or command that asked for it goes away meanwhile.
+/// Starting a node can include a long download.
+async fn finish<T: Send + 'static>(work: impl std::future::Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+    tokio::spawn(work).await?
 }
 
 async fn handle_connect(
     State(mgr): State<Arc<NodeManager>>,
     Json(payload): Json<ConnectPayload>,
 ) -> Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)> {
-    match mgr.connect(payload).await {
+    match finish(async move { mgr.connect(payload).await }).await {
         Ok(msg) => Ok(Json(ApiResponse {
             status: "ok".to_string(),
             message: Some(msg),
@@ -258,7 +278,7 @@ async fn handle_start(
     State(mgr): State<Arc<NodeManager>>,
     Json(payload): Json<StartPayload>,
 ) -> Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)> {
-    match mgr.start_node(&payload.node_id).await {
+    match finish(async move { mgr.start_node(&payload.node_id).await }).await {
         Ok(msg) => Ok(Json(ApiResponse {
             status: "ok".to_string(),
             message: Some(msg),
@@ -320,6 +340,63 @@ async fn handle_stop(
     }))
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AutostartState {
+    pub enabled: bool,
+    /// Something the user should know, such as when yumed starts
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+type ApiError = (StatusCode, Json<ApiResponse>);
+
+fn api_error(status: StatusCode, error: impl std::fmt::Display) -> ApiError {
+    let body = ApiResponse { status: "error".to_string(), message: None, error: Some(error.to_string()) };
+    (status, Json(body))
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SuggestedModel {
+    #[serde(flatten)]
+    pub model: Model,
+    pub fit: Fit,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SystemResponse {
+    pub system: System,
+    /// ID of the best model for this computer
+    pub recommended: String,
+    pub models: Vec<SuggestedModel>,
+}
+
+async fn handle_system(State(mgr): State<Arc<NodeManager>>) -> Result<Json<SystemResponse>, ApiError> {
+    let work_dir = mgr.work_dir.clone();
+    let system = tokio::task::spawn_blocking(move || System::detect(&work_dir))
+        .await
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let models = models::all().into_iter().map(|model| SuggestedModel { fit: models::fit(&model, &system), model }).collect();
+    Ok(Json(SystemResponse { recommended: models::recommend(&system).id, models, system }))
+}
+
+async fn handle_get_autostart(State(mgr): State<Arc<NodeManager>>) -> Json<AutostartState> {
+    let enabled = mgr.autostart.as_ref().is_some_and(|a| a.is_enabled());
+    Json(AutostartState { enabled, note: None })
+}
+
+async fn handle_set_autostart(
+    State(mgr): State<Arc<NodeManager>>,
+    Json(wanted): Json<AutostartState>,
+) -> Result<Json<AutostartState>, ApiError> {
+    let autostart = mgr
+        .autostart
+        .as_ref()
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Starting automatically is not available"))?;
+    let result = if wanted.enabled { autostart.enable() } else { autostart.disable().map(|_| None) };
+    let note = result.map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(AutostartState { enabled: wanted.enabled, note }))
+}
+
 async fn handle_disconnect(
     State(mgr): State<Arc<NodeManager>>,
     Json(payload): Json<DisconnectPayload>,
@@ -374,6 +451,9 @@ pub struct LocalDaemonClient {
     base_url: String,
 }
 
+/// Starting a node can include downloading a large model.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
+
 impl LocalDaemonClient {
     pub fn new(port: u16) -> Self {
         Self {
@@ -415,7 +495,7 @@ impl LocalDaemonClient {
 
     pub async fn connect_node(&self, payload: &ConnectPayload) -> Result<String> {
         let url = format!("{}/api/connect", self.base_url);
-        let resp = self.client.post(&url).json(payload).send().await?;
+        let resp = self.client.post(&url).timeout(DOWNLOAD_TIMEOUT).json(payload).send().await?;
         let status = resp.status();
         let api_resp = resp.json::<ApiResponse>().await?;
 
@@ -433,7 +513,7 @@ impl LocalDaemonClient {
         let payload = StartPayload {
             node_id: node_id.to_string(),
         };
-        let resp = self.client.post(&url).json(&payload).send().await?;
+        let resp = self.client.post(&url).timeout(DOWNLOAD_TIMEOUT).json(&payload).send().await?;
         let status = resp.status();
         let api_resp = resp.json::<ApiResponse>().await?;
 

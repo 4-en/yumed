@@ -1,0 +1,129 @@
+# Tests and builds yumed. scripts/publish-daemon.sh copies this file to the public repository,
+# where a version tag also creates a draft release with the downloads.
+name: yumed
+
+on:
+  push:
+    branches: [public-beta]
+    paths: [.github/workflows/yumed.yml, engine/Cargo.toml]
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/yumed.yml, "**/Cargo.*", "**/*.rs"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yumed-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu on which llama.cpp runs, so that yumed also runs on older systems
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
+        # The public repository contains only the engine folder
+        working-directory: ${{ github.event.repository.name == 'yumed' && '.' || 'engine' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV | grep -Fx "host: ${{ matrix.target }}"
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Install llama.cpp and start a tiny model
+        run: cargo test --release --locked --test engine_tests -- --ignored --nocapture
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Start and stop
+        run: |
+          yumed=target/release/yumed
+          "$yumed" --version
+          "$yumed" --mock --work-dir "$RUNNER_TEMP/yume" --relay ws://127.0.0.1:9 --connect test:test &
+          for _ in {1..20}; do "$yumed" --list | grep -q RUNNING && break; sleep 1; done
+          "$yumed" --list | grep RUNNING
+          "$yumed" --stop
+          wait
+
+      - name: Start automatically
+        run: |
+          export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+          yumed=target/release/yumed
+          "$yumed" --autostart on --mock --work-dir "$RUNNER_TEMP/auto" --relay ws://127.0.0.1:9
+          curl -sf http://127.0.0.1:24848/api/autostart | grep '"enabled":true'
+          curl -sf http://127.0.0.1:24848/api/system
+          "$yumed" --stop
+          sleep 3
+          "$yumed" --list | grep 'not currently running'
+          "$yumed" --autostart off
+          if [ "$RUNNER_OS" = Windows ]; then
+            if MSYS_NO_PATHCONV=1 reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v host.yume.yumed; then exit 1; fi
+          fi
+
+      - name: Pack
+        run: |
+          out=$RUNNER_TEMP/out
+          mkdir "$out"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$out"
+          cp target/release/yumed* "$out" 2>/dev/null || true
+          rm -f "$out"/*.d "$out"/*.pdb
+          ls -l "$out"
+          mkdir "$RUNNER_TEMP/dist"
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd "$out" && 7z a -bso0 "$RUNNER_TEMP/dist/yumed-${{ matrix.target }}.zip" .)
+          else
+            tar -czf "$RUNNER_TEMP/dist/yumed-${{ matrix.target }}.tar.gz" -C "$out" .
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yumed-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  draft-release:
+    if: github.ref_type == 'tag' && github.event.repository.name == 'yumed'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum yumed-* | tee SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "yumed ${TAG#v}" \
+            --notes "Beta. The downloads are not signed. Compare them with SHA256SUMS, or build yumed yourself as described in the README." \
+            yumed-* SHA256SUMS

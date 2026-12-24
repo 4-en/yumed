@@ -441,6 +441,7 @@ async fn test_llama_installer_custom_path_resolution() {
     assert_eq!(bin.file_name().unwrap(), if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
 }
 
+#[cfg(unix)] // The fake llama-server is a shell script
 #[tokio::test]
 async fn test_node_manager_fails_and_closes_node_when_sidecar_fails() {
     let temp_dir = tempfile::tempdir().unwrap();
@@ -451,7 +452,7 @@ async fn test_node_manager_fails_and_closes_node_when_sidecar_fails() {
     // Binary that responds to --version but exits with code 1 when launched as server
     std::fs::write(
         &failing_bin,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"version: 9999 (b9999)\"\n  exit 0\nfi\necho 'error: unknown model architecture'\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"version: 99999 (b9999)\"\n  exit 0\nfi\necho 'error: unknown model architecture'\nexit 1\n",
     ).unwrap();
     #[cfg(unix)]
     {
@@ -498,6 +499,7 @@ async fn test_node_manager_fails_and_closes_node_when_sidecar_fails() {
     assert!(node.last_error.as_ref().unwrap().contains("exit status") || node.last_error.as_ref().unwrap().contains("unknown model architecture"));
 }
 
+#[cfg(unix)] // The fake llama-server is a shell script
 #[test]
 fn test_llama_installer_version_detection() {
     use yume_engine::llama_installer::LlamaInstaller;
@@ -513,34 +515,40 @@ fn test_llama_installer_version_detection() {
         std::fs::set_permissions(&b4000_script, perms).unwrap();
     }
 
-    let b10977_script = temp_dir.path().join("llama-server-10977");
-    std::fs::write(&b10977_script, "#!/bin/sh\necho 'version: 0.4.1-dev (build 10977, commit 0ecb159c9)'\n").unwrap();
+    let b13368_script = temp_dir.path().join("llama-server-13368");
+    std::fs::write(&b13368_script, "#!/bin/sh\necho 'version: 0.4.1-dev (build 13368, commit 0ecb159c9)'\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&b10977_script).unwrap().permissions();
+        let mut perms = std::fs::metadata(&b13368_script).unwrap().permissions();
         perms.set_mode(0o755);
-        std::fs::set_permissions(&b10977_script, perms).unwrap();
+        std::fs::set_permissions(&b13368_script, perms).unwrap();
     }
 
     assert_eq!(LlamaInstaller::get_binary_build_number(&b4000_script), Some(4000));
-    assert_eq!(LlamaInstaller::get_binary_build_number(&b10977_script), Some(10977));
+    assert_eq!(LlamaInstaller::get_binary_build_number(&b13368_script), Some(13368));
 }
 
+/// Downloads the real llama.cpp and a tiny model, so it only runs when asked to:
+/// cargo test --test engine_tests -- --ignored
 #[tokio::test]
 #[ignore]
-async fn test_live_llama_upgrade() {
+async fn test_live_install_and_launch() {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     use yume_engine::llama_installer::LlamaInstaller;
-    let home = std::env::var("HOME").unwrap();
-    let work_dir = std::path::PathBuf::from(home).join(".yume");
-    let res = LlamaInstaller::ensure_installed(&work_dir).await;
-    println!("Upgrade result: {:?}", res);
-    assert!(res.is_ok());
-    let bin = res.unwrap();
-    let build = LlamaInstaller::get_binary_build_number(&bin);
-    println!("Installed build: {:?}", build);
-    assert!(build.unwrap() >= 5100);
+    let dir = tempfile::tempdir().unwrap();
+    let manager = NodeManager::new(dir.path().to_path_buf(), false, None);
+    let model = "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf";
+
+    // Only succeeds once llama-server has loaded the model and answers
+    manager
+        .connect_node("live".into(), "t".into(), "ws://127.0.0.1:9".into(), Some(model.into()), None, None)
+        .await
+        .unwrap();
+    assert!(manager.list_nodes().await.contains(&"live".to_string()));
+    let bin = dir.path().join("bin").join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
+    assert!(LlamaInstaller::get_binary_build_number(&bin).unwrap() >= LlamaInstaller::MIN_SUPPORTED_BUILD);
+    manager.stop_all().await;
 }
 
 #[tokio::test]
@@ -641,10 +649,11 @@ async fn test_failed_launch_is_reported_and_never_replaced_by_mock_replies() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin/llama-server");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    std::fs::write(&bin, "#!/bin/sh\necho 'version: 9999 (b9999)'\n").unwrap();
+    std::fs::write(&bin, "#!/bin/sh\necho 'version: 99999 (b9999)'\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let manager = NodeManager::new(dir.path().to_path_buf(), false, None);
+    let mut manager = NodeManager::new(dir.path().to_path_buf(), false, None);
+    manager.downloader = fast_downloader();
     let sources = [
         (serve("404 Not Found", "", 0).await, "Could not download the model"),
         // The connection breaks after half of the file
@@ -673,8 +682,8 @@ async fn test_failed_launch_is_reported_and_never_replaced_by_mock_replies() {
 async fn test_download_is_complete_or_absent() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("file");
-    let downloader = yume_engine::downloader::Downloader::new();
-    downloader.download_file(&serve("200 OK", "whole", 5).await, &target, None).await.unwrap();
+    let downloader = fast_downloader();
+    downloader.download_file(&serve("200 OK", "whole", 5).await, &target).await.unwrap();
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "whole");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
@@ -720,7 +729,7 @@ async fn test_status_is_available_during_a_long_download() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin/llama-server");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    std::fs::write(&bin, "#!/bin/sh\necho 'version: 9999 (b9999)'\n").unwrap();
+    std::fs::write(&bin, "#!/bin/sh\necho 'version: 99999 (b9999)'\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // Accepts the download request but never answers it
@@ -749,7 +758,7 @@ async fn test_launch_does_not_mistake_another_server_for_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin/llama-server");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    let script = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'version: 9999 (b9999)' && exit 0\necho \"$@\" > \"$0.args\"\nexit 1\n";
+    let script = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'version: 99999 (b9999)' && exit 0\necho \"$@\" > \"$0.args\"\nexit 1\n";
     std::fs::write(&bin, script).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(dir.path().join("m.gguf"), "x").unwrap();
@@ -761,4 +770,186 @@ async fn test_launch_does_not_mistake_another_server_for_its_own() {
     let args = std::fs::read_to_string(dir.path().join("bin/llama-server.args")).unwrap();
     assert!(args.contains("--port ") && !args.contains("--port 49152 "), "{args}");
     drop(taken);
+}
+
+#[test]
+fn test_cuda_downloads_match_the_driver() {
+    use yume_engine::llama_installer::LlamaInstaller as L;
+    let base = "https://github.com/ggml-org/llama.cpp/releases/download/b13368";
+    for (build, runtime) in [
+        ("llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz", Some("cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz")),
+        ("llama-b13368-bin-win-cuda-12.4-x64.zip", Some("cudart-llama-bin-win-cuda-12.4-x64.zip")),
+        ("llama-b13368-bin-ubuntu-x64.tar.gz", None),
+    ] {
+        assert_eq!(L::cuda_runtime_url(&format!("{base}/{build}")), runtime.map(|r| format!("{base}/{r}")));
+    }
+
+    let new = "| NVIDIA-SMI 620.73.04   KMD Version: 620.73.04     CUDA UMD Version: 13.5     |";
+    let old = "| NVIDIA-SMI 550.54.14   Driver Version: 550.54.14   CUDA Version: 12.4     |";
+    assert_eq!(L::driver_cuda_major(new), Some(13));
+    assert_eq!(L::driver_cuda_major(old), Some(12));
+    assert_eq!(L::driver_cuda_major("NVIDIA-SMI has failed"), None);
+}
+
+#[test]
+fn test_autostart_files_survive_special_characters() {
+    use yume_engine::autostart::*;
+    let auto = Autostart {
+        exe: "/home/a b/50%/yumed".into(),
+        args: vec!["--work-dir".into(), "/x/\"q\" $HOME & <y>".into()],
+    };
+    assert!(auto
+        .systemd_unit()
+        .contains(r#"ExecStart="/home/a b/50%%/yumed" "--service" "--work-dir" "/x/\"q\" $$HOME & <y>""#));
+    let plist = auto.launch_agent();
+    assert!(plist.contains("<string>/home/a b/50%/yumed</string>\n    <string>--service</string>"));
+    assert!(plist.contains("$HOME &amp; &lt;y&gt;</string>"));
+
+    // Rules of CommandLineToArgvW: backslashes only matter before a quote
+    assert_eq!(windows_quote(r"C:\a b\"), r#""C:\a b\\""#);
+    assert_eq!(windows_quote(r#"a\"b"#), r#""a\\\"b""#);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_failed_node_is_tried_again_unless_stopped() {
+    use std::os::unix::fs::PermissionsExt;
+    // Mock mode always works, so the first failure comes from a llama-server that cannot start
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin/llama-server");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    let script = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'version: 99999 (b9999)' && exit 0\necho x >> \"$0.starts\"\nexit 1\n";
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let model = dir.path().join("m.gguf");
+    std::fs::write(&model, "x").unwrap();
+    let config = |enabled: bool| {
+        format!(
+            r#"{{"nodes":[{{"node_id":"n","token":"t","relay_url":"ws://127.0.0.1:9","model_source":"path:{}","enabled":{enabled}}}]}}"#,
+            model.display()
+        )
+    };
+    std::fs::write(dir.path().join("config.json"), config(true)).unwrap();
+    let starts = || std::fs::read_to_string(dir.path().join("bin/llama-server.starts")).unwrap_or_default().lines().count();
+
+    let manager = Arc::new(NodeManager::new(dir.path().to_path_buf(), false, None));
+    assert_eq!(manager.load_and_resume_config().await.unwrap(), 0);
+    let node = manager.get_configured_nodes().await.remove(0);
+    assert!(node.enabled && node.last_error.is_some());
+    assert_eq!(starts(), 1);
+
+    let supervisor = {
+        let manager = Arc::clone(&manager);
+        tokio::spawn(async move { manager.supervise(std::time::Duration::from_millis(100)).await })
+    };
+    for _ in 0..100 {
+        if starts() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(starts() >= 3);
+
+    // Stopping it ends the attempts
+    manager.stop_node("n").await.unwrap();
+    let before = starts();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(starts(), before);
+    assert!(!manager.get_configured_nodes().await[0].enabled);
+    supervisor.abort();
+}
+
+fn fast_downloader() -> yume_engine::downloader::Downloader {
+    let mut downloader = yume_engine::downloader::Downloader::new();
+    downloader.retry_delay = std::time::Duration::from_millis(5);
+    downloader
+}
+
+/// Serves `body` with support for ranges, but closes the connection after `limit` bytes.
+async fn serve_in_pieces(body: &'static [u8], limit: usize) -> (String, Arc<std::sync::Mutex<Vec<usize>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&starts);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0u8; 4096];
+            let n = socket.read(&mut request).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..n]).to_lowercase();
+            let start = request
+                .split("range: bytes=")
+                .nth(1)
+                .and_then(|r| r.split('-').next()?.parse::<usize>().ok())
+                .unwrap_or(0);
+            log.lock().unwrap().push(start);
+            let status = if start > 0 { "206 Partial Content" } else { "200 OK" };
+            let rest = &body[start..];
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len());
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&rest[..rest.len().min(limit)]).await;
+        }
+    });
+    (url, starts)
+}
+
+#[tokio::test]
+async fn test_interrupted_download_continues_where_it_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("model.gguf");
+    let (url, starts) = serve_in_pieces(b"0123456789", 4).await;
+    fast_downloader().download_file(&url, &target).await.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"0123456789");
+    assert_eq!(*starts.lock().unwrap(), [0, 4, 8]);
+
+    // Also after yumed was restarted
+    let target = dir.path().join("second.gguf");
+    std::fs::write(dir.path().join("second.gguf.part"), b"012345").unwrap();
+    let (url, starts) = serve_in_pieces(b"0123456789", 100).await;
+    fast_downloader().download_file(&url, &target).await.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"0123456789");
+    assert_eq!(*starts.lock().unwrap(), [6]);
+}
+
+#[test]
+fn test_recommended_model_suits_the_computer() {
+    use yume_engine::hardware::{parse_nvidia_smi, System};
+    use yume_engine::models::{all, find, fit, recommend, Fit};
+    let system = |gpu: Option<f64>, ram_gb: f64, free_disk_gb: Option<f64>| System {
+        gpu: gpu.map(|_| "GPU".into()),
+        gpu_memory_gb: gpu,
+        ram_gb,
+        free_disk_gb,
+    };
+
+    let models = all();
+    for pair in models.windows(2) {
+        assert!(pair[0].download_gb < pair[1].download_gb && pair[0].memory_gb < pair[1].memory_gb);
+    }
+    for m in &models {
+        assert!(m.source.starts_with("hf:") && m.source.ends_with(".gguf") && m.source.split('/').count() == 3);
+        assert!(m.memory_gb > m.download_gb, "{}", m.id);
+        assert_eq!(find(&m.source).as_ref(), Some(m));
+    }
+
+    // More memory never leads to a smaller model, and the suggestion always fits
+    let mut last = 0.0;
+    for gb in [2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 48.0] {
+        let s = system(Some(gb), 32.0, None);
+        let model = recommend(&s);
+        assert_eq!(fit(&model, &s), Fit::Good);
+        assert!(model.memory_gb <= gb && model.download_gb >= last);
+        last = model.download_gb;
+    }
+    // A full disk, a computer without a graphics card, and one where nothing fits
+    assert!(recommend(&system(Some(24.0), 64.0, Some(8.0))).download_gb <= 5.0);
+    assert!(recommend(&system(None, 128.0, None)).download_gb <= 3.0);
+    assert_eq!(recommend(&system(None, 1.0, Some(0.5))), models[0]);
+
+    assert_eq!(parse_nvidia_smi("NVIDIA GeForce RTX 3090, 24576\n"), Some(("NVIDIA GeForce RTX 3090".into(), 24.0)));
+    assert_eq!(parse_nvidia_smi("A, 8192\nA, 8192\n"), Some(("2 x A".into(), 16.0)));
+    assert_eq!(parse_nvidia_smi("No devices were found"), None);
+
+    let here = System::detect(std::path::Path::new("."));
+    assert!(here.ram_gb > 1.0 && here.free_disk_gb.unwrap() > 0.0, "{here:?}");
 }

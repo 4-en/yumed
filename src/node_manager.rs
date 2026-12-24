@@ -1,8 +1,11 @@
+use crate::autostart::Autostart;
 use crate::downloader::Downloader;
 use crate::e2ee::{parse_pairing_secret, write_private_file, NodeIdentity};
+use crate::hardware::System;
 use crate::llama_installer::LlamaInstaller;
 use crate::llama_manager::LlamaManager;
 use crate::local_server::ConnectPayload;
+use crate::models;
 use crate::relay_client::RelayClient;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -10,6 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch, Mutex};
 use tracing::{info, warn};
 
@@ -27,6 +31,9 @@ fn default_true() -> bool {
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct DaemonConfig {
     pub nodes: Vec<ConfiguredNode>,
+    /// Whether the user was asked about starting yumed automatically
+    #[serde(default)]
+    pub autostart_asked: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -71,11 +78,16 @@ pub struct NodeManager {
     /// Held while a node is started, stopped or removed. Starting can include long downloads, during
     /// which `active_nodes` must stay free so that status requests are answered.
     changing_nodes: Mutex<()>,
-    downloader: Downloader,
+    pub downloader: Downloader,
     next_port: AtomicU16,
     /// Asks the main program to exit
     pub shutdown: tokio::sync::Notify,
+    pub autostart: Option<Autostart>,
 }
+
+/// How long to wait before the first new attempt to start a node, doubled after each failure
+pub const RETRY_DELAY: Duration = Duration::from_secs(30);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(600);
 
 impl NodeManager {
     pub fn new(work_dir: PathBuf, mock_mode: bool, local_api_url: Option<String>) -> Self {
@@ -89,11 +101,16 @@ impl NodeManager {
             downloader: Downloader::new(),
             next_port: AtomicU16::new(49152),
             shutdown: tokio::sync::Notify::new(),
+            autostart: None,
         }
     }
 
     pub fn set_default_relay_url(&mut self, url: Option<String>) {
         self.default_relay_url = url;
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.changing_nodes.try_lock().is_err()
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -151,6 +168,7 @@ impl NodeManager {
                     resumed_count += 1;
                 }
                 Err(e) => {
+                    self.keep_enabled(&node.node_id);
                     warn!(
                         "Failed to auto-resume node '{}' from config: {}",
                         node.node_id, e
@@ -160,6 +178,59 @@ impl NodeManager {
         }
 
         Ok(resumed_count)
+    }
+
+    /// A node that worked before stays enabled after a failure, so that it is tried again.
+    fn keep_enabled(&self, node_id: &str) {
+        let path = self.config_path();
+        let mut config = Self::load_config_file(&path);
+        if let Some(node) = config.nodes.iter_mut().find(|n| n.node_id == node_id && n.last_error.is_some()) {
+            node.enabled = true;
+            let _ = Self::save_config_file(&path, &config);
+        }
+    }
+
+    /// Starts enabled nodes that are not running again, for example after a crash, or if the network
+    /// or the graphics driver was not ready when the computer started. Never returns.
+    pub async fn supervise(&self, first_delay: Duration) {
+        let mut waiting: HashMap<String, (Instant, Duration)> = HashMap::new();
+        loop {
+            tokio::time::sleep(first_delay / 4).await;
+            let running = self.list_nodes().await;
+            let config = Self::load_config_file(&self.config_path());
+            for node in config.nodes.into_iter().filter(|n| n.enabled) {
+                let id = node.node_id;
+                if running.contains(&id) {
+                    // Forget earlier failures once it has been running for a while
+                    if waiting.get(&id).is_some_and(|(next, _)| next.elapsed() > MAX_RETRY_DELAY) {
+                        waiting.remove(&id);
+                    }
+                    continue;
+                }
+                let (next, delay) = *waiting.entry(id.clone()).or_insert((Instant::now() + first_delay, first_delay));
+                if Instant::now() < next {
+                    continue;
+                }
+                info!("Node '{}' is not running. Starting it again...", id);
+                let result = self
+                    .connect_node_internal(
+                        id.clone(),
+                        node.token,
+                        node.relay_url,
+                        node.model_source,
+                        node.model_name,
+                        node.node_type,
+                        node.pairing_secret,
+                        false,
+                    )
+                    .await;
+                if result.is_err() {
+                    self.keep_enabled(&id);
+                }
+                let delay = (delay * 2).min(MAX_RETRY_DELAY);
+                waiting.insert(id, (Instant::now() + delay, delay));
+            }
+        }
     }
 
     pub async fn connect_node(
@@ -224,6 +295,9 @@ impl NodeManager {
             model_path,
         ));
         manager.set_crash_sender(crash_tx).await;
+        if let Some(model) = model_source.and_then(models::find) {
+            *manager.model_args.lock().await = model.args;
+        }
         if let Err(e) = manager.start_llama_server(port).await {
             manager.stop_server().await;
             return Err(e);
@@ -283,7 +357,7 @@ impl NodeManager {
         if !target_file.exists() {
             info!("Downloading GGUF model from {} to {}...", download_url, target_file.display());
             self.downloader
-                .download_file(&download_url, &target_file, None)
+                .download_file(&download_url, &target_file)
                 .await
                 .map_err(|e| anyhow!("Could not download the model from {}: {}", download_url, e))?;
         }
@@ -310,6 +384,13 @@ impl NodeManager {
         }
 
         let _changing = self.changing_nodes.lock().await;
+        if !persist {
+            // It may have been stopped or removed while this waited
+            let config = Self::load_config_file(&self.config_path());
+            if !config.nodes.iter().any(|n| n.node_id == node_id && n.enabled) {
+                return Err(anyhow!("Node '{}' was stopped", node_id));
+            }
+        }
 
         // 1. If node is already connected and running, ensure enabled: true in config and return OK
         if let Some(active) = self.active_nodes.lock().await.get(&node_id) {
@@ -362,7 +443,17 @@ impl NodeManager {
             .into_iter()
             .find(|n| n.node_id == node_id);
 
-        let final_model_source = model_source.or_else(|| existing_node.as_ref().and_then(|n| n.model_source.clone()));
+        let known_source = existing_node.as_ref().and_then(|n| n.model_source.clone());
+        let mut final_model_source = match model_source {
+            // Keeps an earlier choice
+            Some(source) if source == models::AUTOMATIC => known_source.or(Some(source)),
+            source => source.or(known_source),
+        };
+        if !self.mock_mode && final_model_source.as_deref() == Some(models::AUTOMATIC) {
+            let model = models::recommend(&System::detect(&self.work_dir));
+            info!("Chose {} for this computer.", model.name);
+            final_model_source = Some(model.source);
+        }
         let final_model_name = model_name.or_else(|| existing_node.as_ref().and_then(|n| n.model_name.clone()));
         let final_node_type = node_type
             .or_else(|| existing_node.as_ref().and_then(|n| n.node_type.clone()))
@@ -377,6 +468,23 @@ impl NodeManager {
             final_model_name.as_deref().or(final_model_source.as_deref()).unwrap_or("Default"),
             relay_url
         );
+
+        if persist && existing_node.is_none() {
+            // Saved before the download, so that it continues if the computer is turned off meanwhile
+            let mut config = Self::load_config_file(&config_file);
+            config.nodes.push(ConfiguredNode {
+                node_id: node_id.clone(),
+                token: token.clone(),
+                relay_url: relay_url.clone(),
+                model_source: final_model_source.clone(),
+                model_name: final_model_name.clone(),
+                node_type: final_node_type.clone(),
+                pairing_secret: final_pairing_secret.clone(),
+                enabled: true,
+                last_error: None,
+            });
+            Self::save_config_file(&config_file, &config)?;
+        }
 
         let port = self.free_port()?;
         let node_dir = self.work_dir.join("nodes").join(&node_id);
@@ -407,7 +515,7 @@ impl NodeManager {
                     });
                 }
                 let _ = Self::save_config_file(&config_file, &config);
-                return Err(anyhow!("Failed to launch compute node '{}': {}", node_id, e));
+                return Err(anyhow!("Failed to launch compute node '{}': {:#}", node_id, e));
             }
         };
 
@@ -481,7 +589,7 @@ impl NodeManager {
                 let mut cfg = NodeManager::load_config_file(&config_path_clone);
                 for n in &mut cfg.nodes {
                     if n.node_id == node_id_for_crash {
-                        n.enabled = false;
+                        // Stays enabled, so that it is started again
                         n.last_error = Some(err_msg.clone());
                         break;
                     }
@@ -508,13 +616,14 @@ impl NodeManager {
         );
 
         // 2. Persist to config.json (or update saved relay if rewritten)
-        if persist || effective_relay != relay_url {
+        {
             let config_file = self.config_path();
             let mut config = Self::load_config_file(&config_file);
             let mut found = false;
             for n in &mut config.nodes {
                 if n.node_id == node_id {
                     n.relay_url = effective_relay.clone();
+                    n.last_error = None;
                     if persist {
                         n.token = token.clone();
                         n.model_source = final_model_source.clone();
@@ -522,7 +631,6 @@ impl NodeManager {
                         n.node_type = final_node_type.clone();
                         n.pairing_secret = final_pairing_secret.clone();
                         n.enabled = true;
-                        n.last_error = None;
                     }
                     found = true;
                     break;
