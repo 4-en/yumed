@@ -11,6 +11,7 @@ use yume_engine::local_server::{
     self, ConnectPayload, LocalDaemonClient, DEFAULT_LOCAL_PORT,
 };
 use yume_engine::node_manager::{NodeManager, RETRY_DELAY};
+use yume_engine::storage::StorageOptions;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -74,9 +75,17 @@ struct Args {
     )]
     allowed_origins: Vec<String>,
 
-    /// Node type ('llm', 'image', 'audio', etc.)
+    /// Node type ('llm', 'storage', 'image', 'audio', etc.)
     #[arg(long = "type", env = "YUME_NODE_TYPE")]
     node_type: Option<String>,
+
+    /// For a storage node: an existing folder for its files, for example on a larger drive
+    #[arg(long, value_name = "FOLDER")]
+    storage_dir: Option<PathBuf>,
+
+    /// For a storage node: how many GB it may use. Can be changed later with the same command
+    #[arg(long, value_name = "GB", value_parser = clap::value_parser!(u64).range(1..))]
+    storage_limit: Option<u64>,
 
     /// Enable verbose logging for llama.cpp sidecar process
     #[arg(long, env = "YUME_LLAMA_VERBOSE")]
@@ -100,6 +109,13 @@ fn parse_on_off(value: &str) -> Result<bool, String> {
 }
 
 impl Args {
+    fn storage_options(&self) -> Option<StorageOptions> {
+        // The daemon may run in another folder
+        let dir = self.storage_dir.as_ref().map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.clone()));
+        let options = StorageOptions { dir, limit_gb: self.storage_limit };
+        (options != StorageOptions::default()).then_some(options)
+    }
+
     /// The options that a yumed in the background needs to behave like this one.
     fn for_service(&self) -> Vec<String> {
         let mut args = Vec::new();
@@ -218,6 +234,7 @@ async fn main() -> anyhow::Result<()> {
         std::env::set_var("YUME_LLAMA_VERBOSE", "1");
     }
     let autostart = Autostart::new(args.for_service())?;
+    let storage_options = args.storage_options();
     let work_dir = args.work_dir.clone().unwrap_or_else(local_server::get_default_work_dir);
     std::fs::create_dir_all(&work_dir)?;
 
@@ -374,6 +391,7 @@ async fn main() -> anyhow::Result<()> {
             let mut payload = parse_connect_string(&connect_str)?;
             payload.relay_url = payload.relay_url.or(Some(args.relay));
             payload.node_type = args.node_type.or(payload.node_type);
+            payload.storage = storage_options;
             match http_client.connect_node(&payload).await {
                 Ok(msg) => println!("✓ {}", msg),
                 Err(e) => {
@@ -476,6 +494,7 @@ async fn main() -> anyhow::Result<()> {
         let mut payload = parse_connect_string(&connect_str)?;
         payload.relay_url = payload.relay_url.or(Some(args.relay.clone()));
         payload.node_type = args.node_type.or(payload.node_type);
+        payload.storage = storage_options;
         let node_id = payload.node_id.clone();
         let mgr = Arc::clone(&node_manager);
         tokio::spawn(async move {
@@ -545,6 +564,7 @@ fn parse_connect_string(s: &str) -> anyhow::Result<ConnectPayload> {
             model_name: payload.name,
             node_type: payload.node_type,
             pairing_secret: payload.pair,
+            storage: None,
         });
     }
 
@@ -559,6 +579,7 @@ fn parse_connect_string(s: &str) -> anyhow::Result<ConnectPayload> {
             model_name: None,
             node_type: None,
             pairing_secret: None,
+            storage: None,
         });
     }
 

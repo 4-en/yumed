@@ -81,6 +81,19 @@ impl System {
     }
 }
 
+/// Memory that no program uses right now, of the graphics cards or of the computer.
+pub fn free_memory_gb(of_cards: bool) -> Option<f64> {
+    if of_cards && !cfg!(target_os = "macos") {
+        let arguments = ["--query-gpu=name,memory.free", "--format=csv,noheader,nounits"];
+        let output = std::process::Command::new("nvidia-smi").args(arguments).output().ok()?;
+        return parse_nvidia_smi(&String::from_utf8_lossy(&output.stdout)).map(|(_, gb)| gb);
+    }
+    let mut system = sysinfo::System::new().ok()?;
+    system.refresh_memory();
+    // Not known on every system
+    Some(system.available_memory() as f64 / GB).filter(|gb| *gb > 0.0)
+}
+
 /// Free space on the disk that contains `path`.
 pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     let path = std::fs::canonicalize(path).ok()?;

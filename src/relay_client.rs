@@ -1,10 +1,16 @@
-use crate::e2ee::{unix_now, Envelope, NodeIdentity};
+use crate::e2ee::{unix_now, Envelope, NodeIdentity, ReplySealer};
+use crate::engine::{Engine, Place, Status};
 use crate::llama_manager::{LlamaManager, ReplyPart};
+use crate::sd_manager::{Progress, SdManager};
+use crate::tools;
+use crate::storage::Storage;
 use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
+use tokio::task::AbortHandle;
 use tokio::time::{interval, sleep, Duration, MissedTickBehavior};
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use tracing::{error, info, warn};
@@ -13,10 +19,42 @@ use tracing::{error, info, warn};
 /// reveal individual tokens.
 const REPLY_INTERVAL: Duration = Duration::from_millis(75);
 
+/// Token counts are rounded up to this. Exact ones would undo the padding that hides how long a reply is.
+const TOKEN_STEP: u64 = 32;
+
+/// The server gives up after two minutes without a message, so waiting requests send one before that.
+const KEEP_ALIVE: Duration = Duration::from_secs(20);
+
+/// What answers the requests of a node
+#[derive(Clone)]
+pub enum Worker {
+    /// A model, which is only in memory while someone needs it
+    Model { engine: Engine, place: Place },
+    Storage(Arc<Storage>),
+}
+
+impl Worker {
+    pub async fn stop(&self) {
+        match self {
+            Worker::Model { place, .. } => place.remove().await,
+            // Every change is complete once it was answered
+            Worker::Storage(_) => {}
+        }
+    }
+
+    /// Whether the model is loaded. Storage is always ready and has no such state.
+    fn status(&self) -> Option<Status> {
+        match self {
+            Worker::Model { place, .. } => place.status(),
+            Worker::Storage(_) => None,
+        }
+    }
+}
+
 pub struct RelayClient {
     relay_url: String,
     engine_token: String,
-    llama_manager: Arc<LlamaManager>,
+    worker: Worker,
     identity: Arc<NodeIdentity>,
     pairing_secret: watch::Receiver<Option<String>>,
 }
@@ -25,14 +63,14 @@ impl RelayClient {
     pub fn new(
         relay_url: String,
         engine_token: String,
-        llama_manager: Arc<LlamaManager>,
+        worker: Worker,
         identity: Arc<NodeIdentity>,
         pairing_secret: watch::Receiver<Option<String>>,
     ) -> Self {
         Self {
             relay_url: relay_url.trim_end_matches('/').to_string(),
             engine_token,
-            llama_manager,
+            worker,
             identity,
             pairing_secret,
         }
@@ -89,8 +127,18 @@ impl RelayClient {
             Message::Text(message.to_string().into())
         };
         write.send(hello(&mut pairing_secret)).await?;
+        let mut changes = match &self.worker {
+            Worker::Model { place, .. } => place.changes(),
+            // Closed at once, so it never reports anything
+            Worker::Storage(_) => watch::channel(()).1,
+        };
+        let mut status = self.worker.status();
+        if let Some(status) = &status {
+            write.send(Message::Text(status.message().to_string().into())).await?;
+        }
         let write_arc = Arc::new(tokio::sync::Mutex::new(write));
 
+        let mut running: HashMap<String, AbortHandle> = HashMap::new();
         loop {
             let msg = tokio::select! {
                 msg = read.next() => match msg {
@@ -103,28 +151,85 @@ impl RelayClient {
                     write_arc.lock().await.send(message).await?;
                     continue;
                 }
+                Ok(()) = changes.changed() => {
+                    let new = self.worker.status();
+                    if let Some(new) = new.filter(|_| new != status) {
+                        write_arc.lock().await.send(Message::Text(new.message().to_string().into())).await?;
+                        status = Some(new);
+                    }
+                    continue;
+                }
             };
             let Message::Text(text) = msg else { continue };
             let Ok(payload) = serde_json::from_str::<Value>(&text) else { continue };
             let Some(client_id) = payload.get("client_id").and_then(|v| v.as_str()) else { continue };
 
             let client_id = client_id.to_string();
-            let llama_mgr = Arc::clone(&self.llama_manager);
+            if payload["type"] == "cancel" {
+                // Nobody waits for this reply anymore. Ending the task also ends the request to
+                // llama-server, which then stops computing.
+                if let Some(request) = running.remove(&client_id) {
+                    request.abort();
+                    info!("Stopped inference for client {}", client_id);
+                }
+                continue;
+            }
+            running.retain(|_, request| !request.is_finished());
+            let request_id = client_id.clone();
+            let worker = self.worker.clone();
+            let secret = self.pairing_secret.borrow().clone();
             let identity = Arc::clone(&self.identity);
             let write_clone = Arc::clone(&write_arc);
-            tokio::spawn(async move {
-                if let Err(e) =
-                    Self::process_request(write_clone, llama_mgr, identity, client_id, payload).await
-                {
-                    error!("Error processing inference request: {}", e);
+            let request = tokio::spawn(async move {
+                let result = match worker {
+                    Worker::Model { engine, place } => {
+                        Self::process_request(write_clone, engine, place, identity, client_id, payload).await
+                    }
+                    Worker::Storage(storage) => {
+                        Self::process_storage(write_clone, storage, identity, secret, client_id, payload).await
+                    }
+                };
+                if let Err(e) = result {
+                    error!("Error processing a request: {}", e);
                 }
             });
+            running.insert(request_id, request.abort_handle());
         }
+    }
+
+    /// One request, one answer.
+    async fn process_storage<S>(
+        write: Arc<tokio::sync::Mutex<S>>,
+        storage: Arc<Storage>,
+        identity: Arc<NodeIdentity>,
+        pairing_secret: Option<String>,
+        client_id: String,
+        payload: Value,
+    ) -> Result<()>
+    where
+        S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin + Send,
+    {
+        let opened = serde_json::from_value::<Envelope>(payload["envelope"].clone())
+            .map_err(|_| anyhow!("This node only accepts encrypted requests."))
+            .and_then(|envelope| identity.open_storage_request(&envelope, unix_now(), pairing_secret.as_deref()));
+        let message = match opened {
+            Ok((operation, data, mut reply)) => {
+                let (answer, data) = storage.run(operation, data).await;
+                reply.storage(&client_id, &answer, &data)?
+            }
+            Err(e) => {
+                warn!("Rejected a request: {}", e);
+                json!({ "client_id": client_id, "type": "system_error", "error": e.to_string() })
+            }
+        };
+        write.lock().await.send(Message::Text(message.to_string().into())).await?;
+        Ok(())
     }
 
     async fn process_request<S>(
         write_arc: Arc<tokio::sync::Mutex<S>>,
-        llama_manager: Arc<LlamaManager>,
+        engine: Engine,
+        place: Place,
         identity: Arc<NodeIdentity>,
         client_id: String,
         payload: Value,
@@ -162,16 +267,121 @@ impl RelayClient {
             }
         };
 
+        let is_image_request = request.image.is_some() || request.image_options;
+        let result = match &engine {
+            Engine::Image(manager) if is_image_request => {
+                // Only the server knows whose node this is. It could lie, but only about this limit.
+                let is_guest = payload["guest"] == true;
+                Self::answer_image(&send, &place, manager, &client_id, request.image, is_guest, &mut reply).await
+            }
+            Engine::Text(manager) if !is_image_request => {
+                let tools = tools::definitions(&request.tools, &request.tool_options);
+                let messages = request.messages;
+                Self::answer_text(&send, &place, Arc::clone(manager), &client_id, messages, tools, &mut reply).await
+            }
+            Engine::Image(_) => Err(anyhow!("This node creates images and cannot chat")),
+            Engine::Text(_) => Err(anyhow!("This node cannot create images")),
+        };
+        if let Err(e) = result {
+            error!("A request failed: {}", e);
+            send(reply.error(&client_id, &e.to_string())?).await?;
+        }
+        send(reply.done(&client_id)?).await?;
+        // Tells the relay, which cannot read the line above, that it can close the request
+        send(json!({ "client_id": client_id, "type": "end" })).await?;
+        info!("Finished a request of client {}", client_id);
+        Ok(())
+    }
+
+    /// Creates an image, or tells what the node can do if there is no `request`.
+    async fn answer_image<F, Fut>(
+        send: &F,
+        place: &Place,
+        manager: &SdManager,
+        client_id: &str,
+        request: Option<Value>,
+        is_guest: bool,
+        reply: &mut ReplySealer,
+    ) -> Result<()>
+    where
+        F: Fn(Value) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let Some(request) = request else {
+            return send(reply.options(client_id, &manager.options(is_guest).await?)?).await;
+        };
+        info!("Creating an image for client {}", client_id);
+        let request = serde_json::from_value(request).map_err(|e| anyhow!("The request is not valid: {e}"))?;
+
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<Progress>();
+        let work = async {
+            let _turn = place.turn().await?;
+            manager.generate(request, is_guest, |progress| { let _ = progress_tx.send(progress); }).await
+        };
+        tokio::pin!(work);
+        let mut last = Progress { stage: "waiting", step: 0, total: 0, ahead: 0 };
+        let mut ticks = interval(KEEP_ALIVE);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let result = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                Some(progress) = progress_rx.recv() => {
+                    last = progress;
+                    ticks.reset();
+                    send(reply.progress(client_id, &last)?).await?;
+                }
+                _ = ticks.tick() => send(reply.progress(client_id, &last)?).await?,
+            }
+        };
+
+        // Before the end of the reply, as for text
+        let mut stats = json!({ "client_id": client_id, "type": "stats", "failed": result.is_err(), "slots": 1 });
+        if let Ok(image) = &result {
+            stats["generation_ms"] = json!(image.generation_ms.next_multiple_of(100));
+        }
+        send(stats).await?;
+        for piece in reply.image(client_id, &result?) {
+            send(piece?).await?;
+        }
+        Ok(())
+    }
+
+    async fn answer_text<F, Fut>(
+        send: &F,
+        place: &Place,
+        llama_manager: Arc<LlamaManager>,
+        client_id: &str,
+        messages: Vec<Value>,
+        tools: Vec<Value>,
+        reply: &mut ReplySealer,
+    ) -> Result<()>
+    where
+        F: Fn(Value) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         info!(
             "Processing inference request for client {} ({} messages)",
             client_id,
-            request.messages.len()
+            messages.len()
         );
 
+        // The model may have to be loaded, or to wait for another one
+        let waiting = place.turn();
+        tokio::pin!(waiting);
+        let mut ticks = interval(KEEP_ALIVE);
+        ticks.tick().await; // the first one comes at once
+        let _turn = loop {
+            tokio::select! {
+                turn = &mut waiting => break turn?,
+                _ = ticks.tick() => send(json!({ "client_id": client_id, "type": "waiting" })).await?,
+            }
+        };
+
         let (token_tx, mut token_rx) = mpsc::channel::<ReplyPart>(256);
+        let model = Arc::clone(&llama_manager);
         let inference = async move {
             llama_manager
-                .stream_inference(request.messages, &request.tools, |part| {
+                .stream_inference(messages, tools, |part| {
                     let token_tx = token_tx.clone();
                     async move {
                         token_tx
@@ -194,9 +404,9 @@ impl RelayClient {
                             let text = std::mem::take(&mut pending);
                             let sent = async {
                                 if !text.is_empty() {
-                                    send(reply.text(&client_id, &text)?).await?;
+                                    send(reply.text(client_id, &text)?).await?;
                                 }
-                                send(reply.tool(&client_id, &tool)?).await
+                                send(reply.tool(client_id, &tool)?).await
                             };
                             if let Err(e) = sent.await {
                                 break Err(e);
@@ -205,7 +415,7 @@ impl RelayClient {
                         None => break Ok(()),
                     },
                     _ = ticks.tick(), if !pending.is_empty() => {
-                        let sent = match reply.text(&client_id, &std::mem::take(&mut pending)) {
+                        let sent = match reply.text(client_id, &std::mem::take(&mut pending)) {
                             Ok(message) => send(message).await,
                             Err(e) => Err(e),
                         };
@@ -219,22 +429,31 @@ impl RelayClient {
             token_rx.close();
             result?;
             if !pending.is_empty() {
-                send(reply.text(&client_id, &pending)?).await?;
+                send(reply.text(client_id, &pending)?).await?;
             }
             Ok::<(), anyhow::Error>(())
         };
 
         let (inference_result, forwarding_result) = tokio::join!(inference, forwarding);
         forwarding_result?;
-        if let Err(e) = inference_result {
-            error!("Inference streaming failed: {}", e);
-            send(reply.error(&client_id, &format!("The node could not finish the reply: {e}"))?).await?;
-        }
-        send(reply.done(&client_id)?).await?;
-        // Tells the relay, which cannot read the line above, that it can close the request
-        send(json!({ "client_id": client_id, "type": "end" })).await?;
 
-        info!("Finished inference for client {}", client_id);
-        Ok(())
+        // For the usage statistics of yume.host. It says how much was done, never what, and comes first
+        // because browsers hang up as soon as they have the end of the reply.
+        let mut stats = json!({ "client_id": client_id, "type": "stats", "failed": inference_result.is_err() });
+        if let Ok(Some(usage)) = &inference_result {
+            stats["input_tokens"] = json!(usage.input_tokens.next_multiple_of(TOKEN_STEP));
+            stats["output_tokens"] = json!(usage.output_tokens.next_multiple_of(TOKEN_STEP));
+            stats["generation_ms"] = json!(usage.generation_ms.next_multiple_of(100));
+        }
+        if let Some(size) = model.model_size().await {
+            stats["model_params"] = json!(size.params);
+            stats["moe"] = json!(size.moe);
+        }
+        if let Some(slots) = model.slots().await {
+            stats["slots"] = json!(slots);
+        }
+        send(stats).await?;
+
+        inference_result.map(|_| ()).map_err(|e| anyhow!("The node could not finish the reply: {e}"))
     }
 }

@@ -1,17 +1,22 @@
 use crate::autostart::Autostart;
 use crate::downloader::Downloader;
+use crate::engine::{self, Engine, Memory, Settings};
+use crate::image_models;
 use crate::e2ee::{parse_pairing_secret, write_private_file, NodeIdentity};
 use crate::hardware::System;
 use crate::llama_installer::LlamaInstaller;
 use crate::llama_manager::LlamaManager;
 use crate::local_server::ConnectPayload;
 use crate::models;
-use crate::relay_client::RelayClient;
+use crate::relay_client::{RelayClient, Worker};
+use crate::sd_installer;
+use crate::sd_manager::{self, SdManager};
+use crate::storage::{self, Storage, StorageOptions};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch, Mutex};
@@ -54,6 +59,9 @@ pub struct ConfiguredNode {
     pub enabled: bool,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Only for storage nodes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageOptions>,
 }
 
 pub struct ActiveNode {
@@ -63,7 +71,7 @@ pub struct ActiveNode {
     pub model_source: Option<String>,
     pub model_name: Option<String>,
     pub node_type: Option<String>,
-    pub llama_manager: Arc<LlamaManager>,
+    pub worker: Worker,
     pub cancel_tx: oneshot::Sender<()>,
     pub identity: Arc<NodeIdentity>,
     pub pairing_tx: watch::Sender<Option<String>>,
@@ -75,11 +83,11 @@ pub struct NodeManager {
     pub local_api_url: Option<String>,
     pub default_relay_url: Option<String>,
     active_nodes: Arc<Mutex<HashMap<String, ActiveNode>>>,
+    memory: Arc<Memory>,
     /// Held while a node is started, stopped or removed. Starting can include long downloads, during
     /// which `active_nodes` must stay free so that status requests are answered.
     changing_nodes: Mutex<()>,
     pub downloader: Downloader,
-    next_port: AtomicU16,
     /// Asks the main program to exit
     pub shutdown: tokio::sync::Notify,
     pub autostart: Option<Autostart>,
@@ -97,9 +105,9 @@ impl NodeManager {
             local_api_url,
             default_relay_url: None,
             active_nodes: Arc::new(Mutex::new(HashMap::new())),
+            memory: Memory::new(Settings::from_env(), None),
             changing_nodes: Mutex::new(()),
             downloader: Downloader::new(),
-            next_port: AtomicU16::new(49152),
             shutdown: tokio::sync::Notify::new(),
             autostart: None,
         }
@@ -159,6 +167,7 @@ impl NodeManager {
                     node.model_name,
                     node.node_type,
                     node.pairing_secret,
+                    None,
                     false,
                 )
                 .await
@@ -221,6 +230,7 @@ impl NodeManager {
                         node.model_name,
                         node.node_type,
                         node.pairing_secret,
+                        None,
                         false,
                     )
                     .await;
@@ -250,6 +260,7 @@ impl NodeManager {
             model_name,
             node_type,
             None,
+            None,
             true,
         )
         .await
@@ -265,19 +276,19 @@ impl NodeManager {
             payload.model_name,
             payload.node_type,
             payload.pairing_secret,
+            payload.storage,
             true,
         )
         .await
     }
 
-    /// Installs llama.cpp and the model if needed and starts them. There is deliberately no fallback
+    /// Installs llama.cpp and the model if needed. There is deliberately no fallback
     /// to mock replies: they would look like a broken model.
-    async fn start_llama(
+    async fn prepare_llama(
         &self,
         model_source: Option<&str>,
-        port: u16,
         crash_tx: tokio::sync::mpsc::Sender<String>,
-    ) -> Result<Arc<LlamaManager>> {
+    ) -> Result<Engine> {
         let (mut bin_path, mut model_path) = (None, None);
         if !self.mock_mode && self.local_api_url.is_none() {
             bin_path = Some(
@@ -297,21 +308,87 @@ impl NodeManager {
         manager.set_crash_sender(crash_tx).await;
         if let Some(model) = model_source.and_then(models::find) {
             *manager.model_args.lock().await = model.args;
-            manager.checks_before_search.store(model.checks_before_search, Ordering::SeqCst);
+            manager.checks_before_tools.store(model.checks_before_search, Ordering::SeqCst);
         }
-        if let Err(e) = manager.start_llama_server(port).await {
-            manager.stop_server().await;
-            return Err(e);
-        }
-        Ok(manager)
+        Ok(Engine::Text(manager))
     }
 
-    /// Skips ports in use. A server that already answers there would be mistaken for the new one.
-    fn free_port(&self) -> Result<u16> {
-        (0..1000)
-            .map(|_| self.next_port.fetch_add(1, Ordering::SeqCst))
-            .find(|&port| port >= 1024 && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
-            .ok_or_else(|| anyhow!("No free local port was found"))
+    /// The same for images, with stable-diffusion.cpp.
+    async fn prepare_image_model(
+        &self,
+        model_source: Option<&str>,
+        node_dir: &Path,
+        crash_tx: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<Engine> {
+        let recommended = image_models::recommend().source;
+        let spec = image_models::Spec::parse(model_source.filter(|s| *s != models::AUTOMATIC).unwrap_or(&recommended))?;
+        let (mut bin_path, mut files) = Default::default();
+        if !self.mock_mode {
+            bin_path = sd_installer::ensure_installed(&self.work_dir)
+                .await
+                .map_err(|e| anyhow!("Could not install stable-diffusion.cpp: {:#}", e))?;
+            files = image_models::download(&spec.files, &self.work_dir, &self.downloader).await?;
+        }
+        let dir = sd_manager::node_dir(node_dir);
+        std::fs::create_dir_all(&dir)?;
+        let manager = Arc::new(SdManager::new(dir, bin_path, files, spec, self.mock_mode));
+        manager.sidecar.set_crash_sender(crash_tx).await;
+        // The program only loads the model for the first image, so this is quick. It remembers the options.
+        let options = async {
+            manager.start(engine::free_port()?).await?;
+            manager.options(false).await
+        };
+        let result = options.await;
+        manager.sidecar.stop().await;
+        result?;
+        Ok(Engine::Image(manager))
+    }
+
+    /// `known` is what an existing node uses, `wanted` what the user asks for now.
+    async fn open_storage(
+        &self,
+        node_id: &str,
+        known: Option<StorageOptions>,
+        wanted: StorageOptions,
+    ) -> Result<(Arc<Storage>, StorageOptions)> {
+        let is_new = known.is_none();
+        let known = known.unwrap_or_default();
+        let wanted_dir = match wanted.dir {
+            Some(dir) if !dir.is_absolute() => return Err(anyhow!("Use the full path of the storage folder")),
+            Some(dir) if !dir.is_dir() => return Err(anyhow!("The folder {} does not exist", dir.display())),
+            Some(dir) => Some(dir.join("yume-storage")),
+            None => None,
+        };
+        if let (Some(old), Some(new)) = (&known.dir, &wanted_dir) {
+            if old != new {
+                return Err(anyhow!("The files of this node are in {}. They cannot be moved yet.", old.display()));
+            }
+        }
+        let dir = known.dir.or(wanted_dir).unwrap_or_else(|| self.work_dir.join("storage"));
+        let existing_parent = dir.parent().unwrap_or(&dir).to_path_buf();
+        let node_id = node_id.to_string();
+        let limit = wanted.limit_gb.or(known.limit_gb);
+        // Counts all files
+        tokio::task::spawn_blocking(move || {
+            let limit = limit.unwrap_or_else(|| {
+                storage::suggested_limit_gb(crate::hardware::free_disk_bytes(&existing_parent).unwrap_or(0))
+            });
+            let storage = Storage::open(&dir, &node_id, limit.saturating_mul(storage::GB), is_new)?;
+            info!("Storing files in {}, up to {} GB.", storage.root().display(), limit);
+            Ok((Arc::new(storage), StorageOptions { dir: Some(dir), limit_gb: Some(limit) }))
+        })
+        .await?
+    }
+
+    async fn give_place(&self, engine: Engine, try_out: bool) -> Result<Worker> {
+        let place = self.memory.add(engine.program(), &self.work_dir).await;
+        if try_out {
+            if let Err(e) = place.try_out().await {
+                place.remove().await;
+                return Err(e);
+            }
+        }
+        Ok(Worker::Model { engine, place })
     }
 
     async fn resolve_model_path(&self, source: Option<&str>) -> Result<PathBuf> {
@@ -375,6 +452,7 @@ impl NodeManager {
         model_name: Option<String>,
         node_type: Option<String>,
         pairing_secret: Option<String>,
+        storage: Option<StorageOptions>,
         persist: bool,
     ) -> Result<String> {
         if !is_valid_node_id(&node_id) {
@@ -382,6 +460,10 @@ impl NodeManager {
         }
         if let Some(secret) = &pairing_secret {
             parse_pairing_secret(secret)?;
+        }
+
+        if let Some(other) = node_type.as_deref().filter(|t| !matches!(*t, "llm" | "image" | storage::NODE_TYPE)) {
+            return Err(anyhow!("This version of yumed does not support nodes of the type '{}'", other));
         }
 
         let _changing = self.changing_nodes.lock().await;
@@ -397,6 +479,10 @@ impl NodeManager {
         if let Some(active) = self.active_nodes.lock().await.get(&node_id) {
             if pairing_secret.is_some() {
                 active.pairing_tx.send_replace(pairing_secret.clone());
+            }
+            let new_limit = storage.as_ref().and_then(|s| s.limit_gb);
+            if let (Worker::Storage(running), Some(limit)) = (&active.worker, new_limit) {
+                running.set_limit(limit.saturating_mul(storage::GB));
             }
             if persist {
                 let config_file = self.config_path();
@@ -419,6 +505,9 @@ impl NodeManager {
                         }
                         if pairing_secret.is_some() {
                             n.pairing_secret = pairing_secret.clone();
+                        }
+                        if let (Some(saved), Some(_)) = (&mut n.storage, new_limit) {
+                            saved.limit_gb = new_limit;
                         }
                         updated = true;
                         break;
@@ -444,6 +533,11 @@ impl NodeManager {
             .into_iter()
             .find(|n| n.node_id == node_id);
 
+        let final_node_type = node_type
+            .or_else(|| existing_node.as_ref().and_then(|n| n.node_type.clone()))
+            .or_else(|| Some("llm".to_string()));
+        let is_image = final_node_type.as_deref() == Some("image");
+
         let known_source = existing_node.as_ref().and_then(|n| n.model_source.clone());
         let mut final_model_source = match model_source {
             // Keeps an earlier choice
@@ -451,16 +545,45 @@ impl NodeManager {
             source => source.or(known_source),
         };
         if !self.mock_mode && final_model_source.as_deref() == Some(models::AUTOMATIC) {
-            let model = models::recommend(&System::detect(&self.work_dir));
-            info!("Chose {} for this computer.", model.name);
-            final_model_source = Some(model.source);
+            let (name, source) = if is_image {
+                let model = image_models::recommend();
+                (model.name, model.source)
+            } else {
+                let model = models::recommend(&System::detect(&self.work_dir));
+                (model.name, model.source)
+            };
+            info!("Chose {} for this computer.", name);
+            final_model_source = Some(source);
         }
         let final_model_name = model_name.or_else(|| existing_node.as_ref().and_then(|n| n.model_name.clone()));
-        let final_node_type = node_type
-            .or_else(|| existing_node.as_ref().and_then(|n| n.node_type.clone()))
-            .or_else(|| Some("llm".to_string()));
         let final_pairing_secret = pairing_secret
             .or_else(|| existing_node.as_ref().and_then(|n| n.pairing_secret.clone()));
+
+        // Before anything is saved, so that a wrong folder is not remembered
+        let mut final_storage = None;
+        let mut opened_storage = None;
+        if final_node_type.as_deref() == Some(storage::NODE_TYPE) {
+            let config = Self::load_config_file(&config_file);
+            let is_other = |n: &&ConfiguredNode| n.node_id != node_id && n.node_type.as_deref() == Some(storage::NODE_TYPE);
+            if let Some(other) = config.nodes.iter().find(is_other) {
+                return Err(anyhow!(
+                    "This computer already has a storage node. To replace it, first run: yumed --disconnect {}",
+                    other.node_id
+                ));
+            }
+            let known = existing_node.as_ref().and_then(|n| n.storage.clone());
+            match self.open_storage(&node_id, known.clone(), storage.unwrap_or_default()).await {
+                Ok((storage, options)) => {
+                    final_storage = Some(options);
+                    opened_storage = Some(Ok(storage));
+                }
+                Err(e) if existing_node.is_none() => return Err(e),
+                Err(e) => {
+                    final_storage = known;
+                    opened_storage = Some(Err(e));
+                }
+            }
+        }
 
         info!(
             "Registering and launching compute node: {} (Type: {:?}, Model: {:?}, Relay: {})...",
@@ -483,19 +606,37 @@ impl NodeManager {
                 pairing_secret: final_pairing_secret.clone(),
                 enabled: true,
                 last_error: None,
+                storage: final_storage.clone(),
             });
             Self::save_config_file(&config_file, &config)?;
         }
 
-        let port = self.free_port()?;
         let node_dir = self.work_dir.join("nodes").join(&node_id);
         std::fs::create_dir_all(&node_dir)?;
         let identity = Arc::new(NodeIdentity::load_or_create(&node_dir, &node_id)?);
         info!("Node '{}' key fingerprint: {}", node_id, identity.fingerprint());
 
         let (crash_tx, mut crash_rx) = tokio::sync::mpsc::channel::<String>(1);
-        let llama_mgr = match self.start_llama(final_model_source.as_deref(), port, crash_tx).await {
-            Ok(manager) => manager,
+        let has_failed = existing_node.as_ref().is_some_and(|n| n.last_error.is_some());
+        let started = match opened_storage {
+            Some(storage) => storage.map(Worker::Storage),
+            None => {
+                let engine = if is_image {
+                    self.prepare_image_model(final_model_source.as_deref(), &node_dir, crash_tx).await
+                } else {
+                    self.prepare_llama(final_model_source.as_deref(), crash_tx).await
+                };
+                match engine {
+                    // New nodes are tried out, so that the owner sees at once if the model does not work, and
+                    // those that failed stay offline until it does. Others stay asleep until someone needs
+                    // them, for example when the computer starts.
+                    Ok(engine) => self.give_place(engine, persist || has_failed).await,
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        let worker = match started {
+            Ok(worker) => worker,
             Err(e) => {
                 warn!("Failed to launch node '{}': {}", node_id, e);
                 let mut config = Self::load_config_file(&config_file);
@@ -513,6 +654,7 @@ impl NodeManager {
                         pairing_secret: final_pairing_secret.clone(),
                         enabled: false,
                         last_error: Some(e.to_string()),
+                        storage: final_storage.clone(),
                     });
                 }
                 let _ = Self::save_config_file(&config_file, &config);
@@ -555,7 +697,7 @@ impl NodeManager {
         let relay_client = RelayClient::new(
             effective_relay.clone(),
             relay_token,
-            Arc::clone(&llama_mgr),
+            worker.clone(),
             Arc::clone(&identity),
             pairing_rx,
         );
@@ -583,7 +725,7 @@ impl NodeManager {
                 let mut lock = active_nodes_clone.lock().await;
                 if let Some(node) = lock.remove(&node_id_for_crash) {
                     let _ = node.cancel_tx.send(());
-                    node.llama_manager.stop_server().await;
+                    node.worker.stop().await;
                 }
                 drop(lock);
 
@@ -609,7 +751,7 @@ impl NodeManager {
                 model_source: final_model_source.clone(),
                 model_name: final_model_name.clone(),
                 node_type: final_node_type.clone(),
-                llama_manager: llama_mgr,
+                worker,
                 cancel_tx,
                 identity,
                 pairing_tx,
@@ -625,6 +767,7 @@ impl NodeManager {
                 if n.node_id == node_id {
                     n.relay_url = effective_relay.clone();
                     n.last_error = None;
+                    n.storage = final_storage.clone();
                     if persist {
                         n.token = token.clone();
                         n.model_source = final_model_source.clone();
@@ -648,6 +791,7 @@ impl NodeManager {
                     pairing_secret: final_pairing_secret,
                     enabled: true,
                     last_error: None,
+                    storage: final_storage,
                 });
             }
             let _ = Self::save_config_file(&config_file, &config);
@@ -665,7 +809,7 @@ impl NodeManager {
 
         let was_active = if let Some(node) = nodes.remove(node_id) {
             let _ = node.cancel_tx.send(());
-            node.llama_manager.stop_server().await;
+            node.worker.stop().await;
             true
         } else {
             false
@@ -739,6 +883,7 @@ impl NodeManager {
             node.model_name,
             node.node_type,
             node.pairing_secret,
+            None,
             false,
         )
         .await
@@ -754,7 +899,7 @@ impl NodeManager {
             for id in all_ids {
                 if let Some(node) = nodes.remove(&id) {
                     let _ = node.cancel_tx.send(());
-                    node.llama_manager.stop_server().await;
+                    node.worker.stop().await;
                 }
             }
             let config_file = self.config_path();
@@ -769,7 +914,7 @@ impl NodeManager {
 
         let was_active = if let Some(node) = nodes.remove(node_id) {
             let _ = node.cancel_tx.send(());
-            node.llama_manager.stop_server().await;
+            node.worker.stop().await;
             true
         } else {
             false
@@ -779,6 +924,10 @@ impl NodeManager {
         let config_file = self.config_path();
         let mut config = Self::load_config_file(&config_file);
         let initial_len = config.nodes.len();
+        // Never deleted by yumed itself: this cannot be undone
+        let kept_files = config.nodes.iter().find(|n| n.node_id == node_id).and_then(|n| n.storage.as_ref())
+            .and_then(|s| s.dir.as_ref())
+            .map(|dir| format!(" Its encrypted files are still in {}.", dir.join(node_id).display()));
         config.nodes.retain(|n| n.node_id != node_id);
 
         if config.nodes.len() != initial_len {
@@ -786,7 +935,11 @@ impl NodeManager {
         }
 
         if was_active || config.nodes.len() != initial_len {
-            let msg = format!("Node '{}' disconnected and removed from configuration.", node_id);
+            let msg = format!(
+                "Node '{}' disconnected and removed from configuration.{}",
+                node_id,
+                kept_files.unwrap_or_default()
+            );
             info!("{}", msg);
             Ok(msg)
         } else {
@@ -818,7 +971,7 @@ impl NodeManager {
         let mut nodes = self.active_nodes.lock().await;
         for (id, node) in nodes.drain() {
             let _ = node.cancel_tx.send(());
-            node.llama_manager.stop_server().await;
+            node.worker.stop().await;
             info!("Stopped node '{}'.", id);
         }
     }

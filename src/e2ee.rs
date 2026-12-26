@@ -4,6 +4,8 @@
 //! same HPKE context plus a fresh random nonce, as in Oblivious HTTP (RFC 9458). The web app
 //! has its own implementation; testdata/e2ee-v1.json is checked by both.
 
+use crate::sd_manager::{Image, Options, Progress};
+use crate::storage::Operation;
 use crate::tools::ToolUse;
 use aes_gcm::{aead::Aead as _, Aes256Gcm, KeyInit, Nonce};
 use anyhow::{anyhow, bail, Context, Result};
@@ -31,6 +33,10 @@ pub const PROTOCOL_VERSION: u8 = 1;
 pub const MAX_CLOCK_SKEW: i64 = 10 * 60;
 /// Replies are padded to a multiple of this, because token lengths can reveal the text.
 const REPLY_PADDING: usize = 256;
+/// Pieces of an image are padded to a multiple of this.
+const IMAGE_PADDING: usize = 64 * 1024;
+/// Small enough that replies on the same connection don't have to wait long
+const IMAGE_PIECE: usize = 190_000;
 const MAX_REMEMBERED_REQUESTS: usize = 100_000;
 
 pub fn encode(bytes: &[u8]) -> String {
@@ -93,6 +99,37 @@ pub struct RequestBody {
     /// Names of the tools that the model may use
     #[serde(default)]
     pub tools: Vec<String>,
+    /// Details about them, see `tools::definitions`
+    #[serde(default)]
+    pub tool_options: Value,
+    /// Asks for an image instead of a reply, see `ImageRequest`
+    #[serde(default)]
+    pub image: Option<Value>,
+    /// Asks what an image node can do, see `Options`
+    #[serde(default)]
+    pub image_options: bool,
+}
+
+#[derive(Deserialize)]
+struct StorageHeader {
+    ts: i64,
+    access: String,
+    #[serde(flatten)]
+    operation: Operation,
+}
+
+/// Puts data behind a JSON header: base64 inside of JSON would make it a third larger. Chunks have only a
+/// few sizes, so only the header needs padding.
+fn frame(header: &Value, data: &[u8]) -> Vec<u8> {
+    let mut header = header.to_string().into_bytes();
+    header.resize((header.len() + 4).next_multiple_of(REPLY_PADDING) - 4, b' ');
+    [&(header.len() as u32).to_be_bytes(), header.as_slice(), data].concat()
+}
+
+fn unframe(plaintext: &[u8]) -> Result<(&[u8], &[u8])> {
+    let malformed = || anyhow!("Malformed encrypted request");
+    let (length, rest) = plaintext.split_first_chunk::<4>().ok_or_else(malformed)?;
+    rest.split_at_checked(u32::from_be_bytes(*length) as usize).ok_or_else(malformed)
 }
 
 /// A node's long-term key pair.
@@ -173,6 +210,32 @@ impl NodeIdentity {
         self.open_request_with_nonce(envelope, now, nonce)
     }
 
+    /// Decrypts a request to a storage node: the operation and its data. Unlike a chat, it can destroy
+    /// something, so it must prove that it comes from someone who knows the pairing secret. Otherwise the
+    /// relay, which knows the public key, could make up requests of its own.
+    pub fn open_storage_request(
+        &self,
+        envelope: &Envelope,
+        now: i64,
+        pairing_secret: Option<&str>,
+    ) -> Result<(Operation, Vec<u8>, ReplySealer)> {
+        let mut nonce = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let secret = pairing_secret
+            .ok_or_else(|| anyhow!("This storage node is not paired. Start it with the command on its node page."))?;
+        let ((header, data), sealer) = self.open(envelope, "yume/storage/v1", now, nonce, |plaintext| {
+            let (header, data) = unframe(plaintext)?;
+            let header: StorageHeader = serde_json::from_slice(header).context("Malformed encrypted request")?;
+            Ok((header.ts, (header, data.to_vec())))
+        })?;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&parse_pairing_secret(secret)?)?;
+        mac.update(b"yume/storage/v1 access\0");
+        mac.update(self.node_id.as_bytes());
+        mac.verify_slice(&decode(&header.access)?)
+            .map_err(|_| anyhow!("Only the owner can use this storage node."))?;
+        Ok((header.operation, data, sealer))
+    }
+
     /// Only for test vectors. Reusing a nonce for the same request breaks the encryption.
     #[doc(hidden)]
     pub fn open_request_with_nonce(
@@ -181,6 +244,22 @@ impl NodeIdentity {
         now: i64,
         reply_nonce: [u8; 32],
     ) -> Result<(RequestBody, ReplySealer)> {
+        self.open(envelope, "yume/e2ee/v1", now, reply_nonce, |plaintext| {
+            let body: RequestBody = serde_json::from_slice(plaintext).context("Malformed encrypted request")?;
+            Ok((body.ts, body))
+        })
+    }
+
+    /// `protocol` keeps different kinds of requests apart. `parse` returns when the request was made and
+    /// its content.
+    fn open<T>(
+        &self,
+        envelope: &Envelope,
+        protocol: &str,
+        now: i64,
+        reply_nonce: [u8; 32],
+        parse: impl Fn(&[u8]) -> Result<(i64, T)>,
+    ) -> Result<(T, ReplySealer)> {
         if envelope.v != PROTOCOL_VERSION {
             bail!("Unsupported encryption version. Please update yumed and reload the web app.");
         }
@@ -191,27 +270,24 @@ impl NodeIdentity {
         let enc = decode(&envelope.enc)?;
         let encapped_key = <Kem as KemTrait>::EncappedKey::from_bytes(&enc)
             .map_err(|_| anyhow!("Invalid encrypted request"))?;
-        let mut info = b"yume/e2ee/v1 request\0".to_vec();
-        info.extend_from_slice(self.node_id.as_bytes());
+        let info = format!("{protocol} request\0{}", self.node_id);
 
         let mut context = setup_receiver::<AesGcm256, HkdfSha256, Kem>(
             &OpModeR::Base,
             &self.private_key,
             &encapped_key,
-            &info,
+            info.as_bytes(),
         )
         .map_err(|_| anyhow!("Could not decrypt the request"))?;
         let plaintext = context
             .open(&decode(&envelope.ct)?, b"")
             .map_err(|_| anyhow!("Could not decrypt the request"))?;
-        let body: RequestBody =
-            serde_json::from_slice(&plaintext).context("Malformed encrypted request")?;
-
-        self.reject_replay(&enc, body.ts, now)?;
+        let (ts, body) = parse(&plaintext)?;
+        self.reject_replay(&enc, ts, now)?;
 
         let mut secret = [0u8; 32];
         context
-            .export(b"yume/e2ee/v1 reply", &mut secret)
+            .export(format!("{protocol} reply").as_bytes(), &mut secret)
             .map_err(|_| anyhow!("Could not derive the reply key"))?;
         Ok((body, ReplySealer::new(&secret, &enc, reply_nonce)?))
     }
@@ -257,9 +333,22 @@ impl ReplySealer {
 
     /// Returns the next relay message. The counter in the nonce fixes each part's position.
     fn seal(&mut self, client_id: &str, part: &Value) -> Result<Value> {
+        self.seal_padded(client_id, part, REPLY_PADDING)
+    }
+
+    fn seal_padded(&mut self, client_id: &str, part: &Value, padding: usize) -> Result<Value> {
         let mut plaintext = part.to_string().into_bytes();
         // Trailing spaces are valid JSON, so the padding needs no format of its own
-        plaintext.resize(plaintext.len().next_multiple_of(REPLY_PADDING), b' ');
+        plaintext.resize(plaintext.len().next_multiple_of(padding), b' ');
+        self.seal_bytes(client_id, &plaintext)
+    }
+
+    /// The answer of a storage node.
+    pub fn storage(&mut self, client_id: &str, answer: &Value, data: &[u8]) -> Result<Value> {
+        self.seal_bytes(client_id, &frame(answer, data))
+    }
+
+    fn seal_bytes(&mut self, client_id: &str, plaintext: &[u8]) -> Result<Value> {
 
         let mut nonce = self.base_nonce;
         for (byte, count) in nonce[4..].iter_mut().zip(self.counter.to_be_bytes()) {
@@ -267,7 +356,7 @@ impl ReplySealer {
         }
         let ct = self
             .cipher
-            .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
+            .encrypt(Nonce::from_slice(&nonce), plaintext)
             .map_err(|_| anyhow!("Encryption failed"))?;
 
         let mut message = json!({ "client_id": client_id, "type": "chunk", "ct": encode(&ct) });
@@ -284,6 +373,24 @@ impl ReplySealer {
 
     pub fn tool(&mut self, client_id: &str, tool: &ToolUse) -> Result<Value> {
         self.seal(client_id, &json!({ "tool": tool }))
+    }
+
+    pub fn progress(&mut self, client_id: &str, progress: &Progress) -> Result<Value> {
+        self.seal(client_id, &json!({ "progress": progress }))
+    }
+
+    pub fn options(&mut self, client_id: &str, options: &Options) -> Result<Value> {
+        self.seal(client_id, &json!({ "options": options }))
+    }
+
+    /// An image in several messages, to be put together in this order.
+    pub fn image<'a>(&'a mut self, client_id: &'a str, image: &'a Image) -> impl Iterator<Item = Result<Value>> + 'a {
+        image.data.chunks(IMAGE_PIECE).map(move |piece| {
+            let part = json!({ "image": {
+                "format": "webp", "seed": image.seed, "size": image.data.len(), "data": BASE64_STANDARD.encode(piece)
+            } });
+            self.seal_padded(client_id, &part, IMAGE_PADDING)
+        })
     }
 
     pub fn error(&mut self, client_id: &str, error: &str) -> Result<Value> {

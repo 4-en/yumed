@@ -1,7 +1,9 @@
 use crate::downloader::{progress, Progress};
 use crate::hardware::System;
+use crate::image_models::{self, ImageModel};
 use crate::models::{self, Fit, Model};
 use crate::node_manager::NodeManager;
+use crate::storage::{self, StorageOptions};
 use anyhow::{anyhow, Result};
 use axum::{
     extract::{Request, State},
@@ -39,6 +41,9 @@ pub struct ConnectPayload {
     pub node_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_secret: Option<String>,
+    /// Only for storage nodes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageOptions>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -368,6 +373,25 @@ pub struct SystemResponse {
     /// ID of the best model for this computer
     pub recommended: String,
     pub models: Vec<SuggestedModel>,
+    #[serde(default)]
+    pub image_models: Vec<SuggestedImageModel>,
+    /// Missing in versions without storage nodes
+    #[serde(default)]
+    pub storage: Option<StorageInfo>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct StorageInfo {
+    /// There can be only one storage node per computer: they would share the same disk
+    pub node_id: Option<String>,
+    pub suggested_limit_gb: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SuggestedImageModel {
+    #[serde(flatten)]
+    pub model: ImageModel,
+    pub fit: Fit,
 }
 
 async fn handle_system(State(mgr): State<Arc<NodeManager>>) -> Result<Json<SystemResponse>, ApiError> {
@@ -376,7 +400,15 @@ async fn handle_system(State(mgr): State<Arc<NodeManager>>) -> Result<Json<Syste
         .await
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let models = models::all().into_iter().map(|model| SuggestedModel { fit: models::fit(&model, &system), model }).collect();
-    Ok(Json(SystemResponse { recommended: models::recommend(&system).id, models, system }))
+    let image_models =
+        image_models::all().into_iter().map(|model| SuggestedImageModel { fit: image_models::fit(&model, &system), model }).collect();
+    let free = (system.free_disk_gb.unwrap_or(0.0) * storage::GB as f64) as u64;
+    let nodes = mgr.get_configured_nodes().await;
+    let storage = Some(StorageInfo {
+        node_id: nodes.into_iter().find(|n| n.node_type.as_deref() == Some(storage::NODE_TYPE)).map(|n| n.node_id),
+        suggested_limit_gb: storage::suggested_limit_gb(free),
+    });
+    Ok(Json(SystemResponse { image_models, recommended: models::recommend(&system).id, models, system, storage }))
 }
 
 async fn handle_get_autostart(State(mgr): State<Arc<NodeManager>>) -> Json<AutostartState> {

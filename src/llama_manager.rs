@@ -1,15 +1,13 @@
-use crate::tools::{self, ToolUse, Tools};
-use anyhow::{anyhow, Context, Result};
+use crate::gguf::{self, ModelSize};
+use crate::sidecar::Sidecar;
+use crate::tools::{self, ImageCall, ToolUse, Tools};
+use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{Mutex, OnceCell};
 use tracing::{info, warn};
-
-const MODEL_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// A piece of a reply, in the order in which the user should see them.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,9 +16,20 @@ pub enum ReplyPart {
     Tool(ToolUse),
 }
 
+/// How much the model read and wrote for a reply, including what it did with tools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// How long the model was writing, without loading, reading and using tools
+    pub generation_ms: u64,
+}
+
 /// What the model said in one go
 #[derive(Default)]
 struct Answer {
+    /// Missing if the server does not report it
+    usage: Option<Usage>,
     text: String,
     reasoning: String,
     calls: Vec<Value>,
@@ -56,19 +65,15 @@ pub struct LlamaManager {
     pub tools: Tools,
     /// Options that suit the model
     pub model_args: Mutex<Vec<String>>,
-    /// Whether to ask the model first if a message needs a search
-    pub checks_before_search: AtomicBool,
+    /// Whether to ask the model first if a message needs a tool
+    pub checks_before_tools: AtomicBool,
     pub work_dir: PathBuf,
     bin_path: PathBuf,
     model_path: PathBuf,
+    model_size: OnceCell<Option<ModelSize>>,
     local_api_url: Option<String>,
     mock: bool,
-    /// Ends the watcher of the running server, and the watcher itself
-    stop_signal: Arc<Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>>,
-    active_port: Arc<Mutex<Option<u16>>>,
-    recent_logs: Arc<Mutex<VecDeque<String>>>,
-    is_intentional_stop: Arc<AtomicBool>,
-    crash_sender: Arc<Mutex<Option<tokio::sync::mpsc::Sender<String>>>>,
+    pub sidecar: Sidecar,
     http_client: Client,
 }
 
@@ -87,17 +92,14 @@ impl LlamaManager {
         Self {
             tools: Tools::default(),
             model_args: Mutex::new(Vec::new()),
-            checks_before_search: AtomicBool::new(false),
+            checks_before_tools: AtomicBool::new(false),
             work_dir,
             bin_path,
             model_path,
+            model_size: OnceCell::new(),
             local_api_url,
             mock,
-            stop_signal: Arc::new(Mutex::new(None)),
-            active_port: Arc::new(Mutex::new(None)),
-            recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(50))),
-            is_intentional_stop: Arc::new(AtomicBool::new(false)),
-            crash_sender: Arc::new(Mutex::new(None)),
+            sidecar: Sidecar::new("llama-server"),
             http_client: Client::builder()
                 // Limits the wait for the next piece, not the whole reply: that can take many minutes
                 .connect_timeout(std::time::Duration::from_secs(10))
@@ -108,12 +110,11 @@ impl LlamaManager {
     }
 
     pub async fn set_crash_sender(&self, tx: tokio::sync::mpsc::Sender<String>) {
-        let mut lock = self.crash_sender.lock().await;
-        *lock = Some(tx);
+        self.sidecar.set_crash_sender(tx).await;
     }
 
     pub async fn start_llama_server(&self, port: u16) -> Result<()> {
-        if self.mock || self.local_api_url.is_some() {
+        if self.is_external() {
             info!("Using mock/external backend mode. Skipping spawning internal llama-server.");
             return Ok(());
         }
@@ -138,15 +139,9 @@ impl LlamaManager {
             .arg("--port")
             .arg(port.to_string())
             .arg("--host")
-            .arg("127.0.0.1")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .arg("127.0.0.1");
 
-        if let Some(parent) = self.bin_path.parent() {
-            let cur_ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-            cmd.env("LD_LIBRARY_PATH", format!("{}:{}", parent.display(), cur_ld));
-        }
+        Sidecar::use_own_libraries(&mut cmd, &self.bin_path);
 
         // Enough for long conversations. The full size of current models would fill the whole
         // graphics memory. llama.cpp itself decides how much of the model fits on the card.
@@ -161,228 +156,98 @@ impl LlamaManager {
             cmd.arg("--log-verbosity").arg("2");
         }
 
-        self.is_intentional_stop.store(false, Ordering::SeqCst);
-        let mut child = cmd.spawn().with_context(|| {
-            format!("Failed to spawn llama-server process at {}", self.bin_path.display())
-        })?;
-
-        let logs = Arc::clone(&self.recent_logs);
-        {
-            let mut l = logs.lock().await;
-            l.clear();
-        }
-
-        if let Some(stdout) = child.stdout.take() {
-            let l_clone = Arc::clone(&logs);
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut reader = tokio::io::BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if is_verbose {
-                        tracing::info!("[llama-server] {}", line);
-                    } else {
-                        let lower = line.to_lowercase();
-                        if lower.contains("error") || lower.contains("failed") {
-                            tracing::error!("[llama-server] {}", line);
-                        } else if lower.contains("warn") {
-                            tracing::warn!("[llama-server] {}", line);
-                        } else {
-                            tracing::debug!("[llama-server] {}", line);
-                        }
-                    }
-                    let mut l = l_clone.lock().await;
-                    if l.len() >= 40 {
-                        l.pop_front();
-                    }
-                    l.push_back(line);
-                }
-            });
-        }
-
-        if let Some(stderr) = child.stderr.take() {
-            let l_clone = Arc::clone(&logs);
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut reader = tokio::io::BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if is_verbose {
-                        tracing::info!("[llama-server] {}", line);
-                    } else {
-                        let lower = line.to_lowercase();
-                        if lower.contains("error") || lower.contains("failed") {
-                            tracing::error!("[llama-server] {}", line);
-                        } else if lower.contains("warn") {
-                            tracing::warn!("[llama-server] {}", line);
-                        } else {
-                            tracing::debug!("[llama-server] {}", line);
-                        }
-                    }
-                    let mut l = l_clone.lock().await;
-                    if l.len() >= 40 {
-                        l.pop_front();
-                    }
-                    l.push_back(line);
-                }
-            });
-        }
-
-        // Poll for server readiness or immediate exit
-        // Large models can take minutes to load from a slow disk; a crash is noticed right away
-        let start_time = std::time::Instant::now();
-        let health_url = format!("http://127.0.0.1:{}/health", port);
-        let mut is_ready = false;
-
-        while start_time.elapsed() < MODEL_LOAD_TIMEOUT {
-            // 1. Check if child exited
-            if let Ok(Some(status)) = child.try_wait() {
-                tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
-                let err_details = Self::extract_error_summary(&logs).await;
-                return Err(anyhow!(
-                    "llama-server process exited immediately with status: {}. {}",
-                    status,
-                    err_details
-                ));
-            }
-
-            // 2. Probe health endpoint
-            if let Ok(resp) = self.http_client.get(&health_url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(body) = resp.json::<Value>().await {
-                        let status_str = body.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                        if status_str == "ok" || status_str.is_empty() {
-                            is_ready = true;
-                            break;
-                        } else if status_str == "loading model" {
-                            tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
-                            continue;
-                        }
-                    } else {
-                        is_ready = true;
-                        break;
-                    }
-                }
-            }
-
-            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-        }
-
-        if !is_ready {
-            let _ = child.kill().await;
-            let err_details = Self::extract_error_summary(&logs).await;
-            return Err(anyhow!(
-                "llama-server was not ready within {} seconds: {}",
-                MODEL_LOAD_TIMEOUT.as_secs(),
-                err_details
-            ));
-        }
-
-        let mut port_lock = self.active_port.lock().await;
-        *port_lock = Some(port);
-
-        // Prepare stop channel and watcher
-        let (stop_tx, stop_rx) = oneshot::channel();
-        let intentional = Arc::clone(&self.is_intentional_stop);
-        let crash_tx_lock = Arc::clone(&self.crash_sender);
-        let logs_for_watch = Arc::clone(&self.recent_logs);
-        let mut child_to_watch = child;
-
-        let watcher = tokio::spawn(async move {
-            tokio::select! {
-                status = child_to_watch.wait() => {
-                    if !intentional.load(Ordering::SeqCst) {
-                        tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
-                        let err_summary = Self::extract_error_summary(&logs_for_watch).await;
-                        let err_msg = format!("llama-server process exited unexpectedly ({:?}): {}", status, err_summary);
-                        warn!("{}", err_msg);
-
-                        let lock = crash_tx_lock.lock().await;
-                        if let Some(ref tx) = *lock {
-                            let _ = tx.send(err_msg).await;
-                        }
-                    }
-                }
-                _ = stop_rx => {
-                    info!("Received stop signal for llama-server process. Terminating...");
-                    let _ = child_to_watch.kill().await;
-                }
-            }
-        });
-        *self.stop_signal.lock().await = Some((stop_tx, watcher));
-
-        info!("llama-server sidecar process started successfully on port {}.", port);
-        Ok(())
-    }
-
-    async fn extract_error_summary(logs: &Arc<Mutex<VecDeque<String>>>) -> String {
-        let l = logs.lock().await;
-        let mut err_lines: Vec<String> = Vec::new();
-        for line in l.iter().rev() {
-            let lower = line.to_lowercase();
-            if lower.contains("error")
-                || lower.contains("failed")
-                || lower.contains("unknown")
-                || lower.contains("invalid")
-                || lower.contains("exception")
-            {
-                err_lines.push(line.trim().to_string());
-                if err_lines.len() >= 3 {
-                    break;
-                }
-            }
-        }
-        if err_lines.is_empty() {
-            for line in l.iter().rev().take(2) {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    err_lines.push(trimmed.to_string());
-                }
-            }
-        }
-        err_lines.reverse();
-        if err_lines.is_empty() {
-            "Check model format and GPU configuration.".to_string()
-        } else {
-            err_lines.join(" | ")
-        }
+        let health_url = format!("http://127.0.0.1:{port}/health");
+        self.sidecar.start(cmd, port, is_verbose, || self.http_client.get(&health_url)).await
     }
 
     pub async fn stop_server(&self) {
-        self.is_intentional_stop.store(true, Ordering::SeqCst);
-        if let Some((tx, watcher)) = self.stop_signal.lock().await.take() {
-            let _ = tx.send(());
-            // Otherwise yumed could exit first and leave the server running
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), watcher).await;
-        }
-        let mut port_lock = self.active_port.lock().await;
-        *port_lock = None;
+        self.sidecar.stop().await;
     }
 
     pub async fn active_port(&self) -> Option<u16> {
-        *self.active_port.lock().await
+        self.sidecar.active_port().await
     }
 
-    /// `tools` are the names of the tools that the model may use.
-    pub async fn stream_inference<F, Fut>(&self, messages: Vec<Value>, tools: &[String], on_part: F) -> Result<()>
+    /// Whether a server that yumed did not start answers
+    pub fn uses_other_server(&self) -> bool {
+        self.local_api_url.is_some()
+    }
+
+    /// Whether something else than llama-server answers
+    pub fn is_external(&self) -> bool {
+        self.mock || self.local_api_url.is_some()
+    }
+
+    /// Roughly the graphics memory that it needs, including a conversation
+    pub fn memory_gb(&self) -> f64 {
+        if self.is_external() {
+            return 0.0;
+        }
+        std::fs::metadata(&self.model_path).map_or(0.0, |file| file.len() as f64 / 1e9 * 1.1 + 2.0)
+    }
+
+    /// The size of the model, if it is known. Read from its file once.
+    pub async fn model_size(&self) -> Option<ModelSize> {
+        if self.mock {
+            return Some(ModelSize { params: 1_000_000_000, moe: false });
+        }
+        if self.local_api_url.is_some() {
+            return None; // another program chose the model
+        }
+        *self
+            .model_size
+            .get_or_init(|| async {
+                let path = self.model_path.clone();
+                match tokio::task::spawn_blocking(move || gguf::model_size(&path)).await {
+                    Ok(Ok(size)) => Some(size),
+                    Ok(Err(e)) => {
+                        warn!("{e:#}");
+                        None
+                    }
+                    Err(_) => None,
+                }
+            })
+            .await
+    }
+
+    /// How many replies the model can write at the same time, if it is known. More have to wait.
+    pub async fn slots(&self) -> Option<u64> {
+        if self.mock {
+            return Some(4);
+        }
+        let port = self.active_port().await?;
+        let request = self.http_client.get(format!("http://127.0.0.1:{port}/props"));
+        let response = request.timeout(std::time::Duration::from_secs(2)).send().await.ok()?;
+        response.json::<Value>().await.ok()?["total_slots"].as_u64()
+    }
+
+    /// `tools` are the definitions of the tools that the model may use. Returns the usage if it is known.
+    pub async fn stream_inference<F, Fut>(
+        &self,
+        messages: Vec<Value>,
+        tools: Vec<Value>,
+        on_part: F,
+    ) -> Result<Option<Usage>>
     where
         F: FnMut(ReplyPart) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         if self.mock {
-            self.stream_mock_response(&messages, tools, on_part).await
+            self.stream_mock_response(&messages, &tools, on_part).await
         } else {
             let target_url = if let Some(ref custom_url) = self.local_api_url {
                 custom_url.clone()
-            } else if let Some(port) = *self.active_port.lock().await {
+            } else if let Some(port) = self.active_port().await {
                 format!("http://127.0.0.1:{}", port)
             } else {
                 return Err(anyhow!("llama-server engine is not active or has exited"));
             };
 
-            self.stream_local_api_response(&target_url, messages, tools::definitions(tools), on_part).await
+            self.stream_local_api_response(&target_url, messages, tools, on_part).await
         }
     }
 
-    async fn stream_mock_response<F, Fut>(&self, messages: &[Value], tools: &[String], mut on_part: F) -> Result<()>
+    async fn stream_mock_response<F, Fut>(&self, messages: &[Value], tools: &[Value], mut on_part: F) -> Result<Option<Usage>>
     where
         F: FnMut(ReplyPart) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
@@ -391,7 +256,7 @@ impl LlamaManager {
         let text = format!("Pong: {}", prompt);
 
         // Shows how a tool looks in the web app, without using it
-        if let Some(query) = prompt.strip_prefix("search ").filter(|_| !tools::definitions(tools).is_empty()) {
+        if let Some(query) = prompt.strip_prefix("search ").filter(|_| tools::contains(tools, tools::WEB_SEARCH)) {
             let mut tool = ToolUse {
                 id: 0,
                 name: tools::WEB_SEARCH.into(),
@@ -399,11 +264,25 @@ impl LlamaManager {
                 done: false,
                 sources: Vec::new(),
                 error: None,
+                image: None,
             };
             on_part(ReplyPart::Tool(tool.clone())).await?;
             tool.done = true;
             tool.sources = vec![tools::Source { title: "Example".into(), url: "https://example.com/".into() }];
             on_part(ReplyPart::Tool(tool)).await?;
+        }
+
+        if let Some(prompt) = prompt.strip_prefix("draw ").filter(|_| tools::contains(tools, tools::GENERATE_IMAGE)) {
+            on_part(ReplyPart::Tool(ToolUse {
+                id: 0,
+                name: tools::GENERATE_IMAGE.into(),
+                input: prompt.into(),
+                done: true,
+                sources: Vec::new(),
+                error: None,
+                image: Some(ImageCall { prompt: prompt.into(), shape: "landscape".into() }),
+            }))
+            .await?;
         }
 
         let words: Vec<&str> = text.split(' ').collect();
@@ -413,7 +292,8 @@ impl LlamaManager {
             tokio::time::sleep(tokio::time::Duration::from_millis(35)).await;
         }
 
-        Ok(())
+        // Words, since there is no model to count tokens
+        Ok(Some(Usage { input_tokens: prompt.split(' ').count() as u64, output_tokens: words.len() as u64, generation_ms: words.len() as u64 * 35 }))
     }
 
     /// Lets the model answer, and use tools in between.
@@ -423,7 +303,7 @@ impl LlamaManager {
         mut messages: Vec<Value>,
         mut tools: Vec<Value>,
         mut on_part: F,
-    ) -> Result<()>
+    ) -> Result<Option<Usage>>
     where
         F: FnMut(ReplyPart) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
@@ -433,31 +313,44 @@ impl LlamaManager {
         } else {
             format!("{}/v1/chat/completions", base_url.trim_end_matches('/'))
         };
-        if !tools.is_empty() && self.checks_before_search.load(Ordering::SeqCst) {
-            // If this fails, the model can still decide to search
-            if self.complete(&endpoint, &tools::search_check(&messages)).await.is_ok_and(|a| a.trim() == "no") {
-                tools.clear();
+        if self.checks_before_tools.load(Ordering::SeqCst) {
+            // Not at the same time, since the model may only have one slot
+            for name in [tools::WEB_SEARCH, tools::GENERATE_IMAGE] {
+                // If this fails, the model can still decide itself
+                if tools::contains(&tools, name)
+                    && self.complete(&endpoint, &tools::check(name, &messages)).await.is_ok_and(|a| a.trim() == "no")
+                {
+                    tools.retain(|tool| tool["function"]["name"] != name);
+                }
             }
         }
-        if !tools.is_empty() {
-            tools::add_instructions(&mut messages);
-        }
+        messages = tools::restore_calls(messages, &tools);
+        tools::add_instructions(&mut messages, &tools);
 
         let asked = messages.len();
         let mut results = Vec::new();
         let mut uses = 0;
+        let mut has_image = false;
+        let mut usage = Some(Usage::default());
         loop {
             if uses >= tools::MAX_USES {
                 tools.clear();
-                tools::ask_for_answer(&mut messages, asked, &results);
+                tools::ask_for_answer(&mut messages, asked, &results, has_image);
             }
             let mut payload = json!({ "model": "local-model", "messages": messages, "stream": true });
+            payload["stream_options"] = json!({ "include_usage": true });
             if !tools.is_empty() {
                 payload["tools"] = json!(tools);
             }
-            let answer = self.stream_completion(&endpoint, &payload, &mut on_part).await?;
+            let answer = self.stream_completion(&endpoint, payload, &mut on_part).await?;
+            // A partial sum would be misleading
+            usage = usage.zip(answer.usage).map(|(a, b)| Usage {
+                input_tokens: a.input_tokens.saturating_add(b.input_tokens),
+                output_tokens: a.output_tokens.saturating_add(b.output_tokens),
+                generation_ms: a.generation_ms.saturating_add(b.generation_ms),
+            });
             if answer.calls.is_empty() || tools.is_empty() {
-                return Ok(());
+                return Ok(usage);
             }
 
             let mut message = json!({ "role": "assistant", "content": answer.text, "tool_calls": answer.calls });
@@ -472,6 +365,11 @@ impl LlamaManager {
                 let name = call["function"]["name"].as_str().unwrap_or_default();
                 let arguments = call["function"]["arguments"].as_str().unwrap_or_default();
                 let arguments: Value = serde_json::from_str(arguments).unwrap_or_default();
+                if name == tools::GENERATE_IMAGE && has_image {
+                    // One for each reply. Small models would go on, so the next answer is the last one.
+                    uses = tools::MAX_USES;
+                    break;
+                }
                 let mut tool_use = ToolUse {
                     id: uses,
                     name: name.to_string(),
@@ -479,8 +377,26 @@ impl LlamaManager {
                     done: false,
                     sources: Vec::new(),
                     error: None,
+                    image: None,
                 };
                 uses += 1;
+                if name == tools::GENERATE_IMAGE {
+                    tool_use.done = true;
+                    let content = match ImageCall::read(&arguments) {
+                        Ok(image) => {
+                            has_image = true;
+                            tool_use.image = Some(image);
+                            tools::IMAGE_RESULT.to_string()
+                        }
+                        Err(e) => {
+                            tool_use.error = Some(e.to_string());
+                            format!("This did not work: {e}.")
+                        }
+                    };
+                    on_part(ReplyPart::Tool(tool_use)).await?;
+                    messages.push(json!({ "role": "tool", "tool_call_id": call["id"], "content": content }));
+                    continue;
+                }
                 on_part(ReplyPart::Tool(tool_use.clone())).await?;
 
                 let content = match self.tools.run(name, &arguments).await {
@@ -508,7 +424,7 @@ impl LlamaManager {
         Ok(answer["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string())
     }
 
-    async fn stream_completion<F, Fut>(&self, endpoint: &str, payload: &Value, on_part: &mut F) -> Result<Answer>
+    async fn stream_completion<F, Fut>(&self, endpoint: &str, mut payload: Value, on_part: &mut F) -> Result<Answer>
     where
         F: FnMut(ReplyPart) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
@@ -519,12 +435,17 @@ impl LlamaManager {
 
         while attempts < max_attempts {
             attempts += 1;
-            match self.http_client.post(endpoint).json(payload).send().await {
+            match self.http_client.post(endpoint).json(&payload).send().await {
                 Ok(res) => {
                     if res.status().is_success() {
                         response = Some(res);
                         break;
-                    } else if attempts == max_attempts {
+                    }
+                    if matches!(res.status().as_u16(), 400 | 422) {
+                        // Some servers do not know this option
+                        payload.as_object_mut().map(|p| p.remove("stream_options"));
+                    }
+                    if attempts == max_attempts {
                         return Err(anyhow!("Local LLM API returned status: {}", res.status()));
                     }
                 }
@@ -548,6 +469,7 @@ impl LlamaManager {
         // Network packets can end anywhere, even inside a character, so only whole lines are read
         let mut buffer: Vec<u8> = Vec::new();
         let mut answer = Answer::default();
+        let mut writing_since: Option<std::time::Instant> = None;
         while let Some(item) = stream.next().await {
             let bytes = item.map_err(|e| anyhow!("Error streaming response: {}", e))?;
             buffer.extend_from_slice(&bytes);
@@ -563,7 +485,17 @@ impl LlamaManager {
                 if let Some(message) = parsed["error"]["message"].as_str() {
                     return Err(anyhow!("{}", message));
                 }
+                if let (Some(input_tokens), Some(output_tokens)) =
+                    (parsed["usage"]["prompt_tokens"].as_u64(), parsed["usage"]["completion_tokens"].as_u64())
+                {
+                    let generation_ms = writing_since.map_or(0, |start| start.elapsed().as_millis() as u64);
+                    answer.usage = Some(Usage { input_tokens, output_tokens, generation_ms });
+                }
                 let delta = &parsed["choices"][0]["delta"];
+                let is_empty = |v: &Value| v.is_null() || v.as_str() == Some("");
+                if ["content", "reasoning_content", "tool_calls"].iter().any(|k| !is_empty(&delta[k])) {
+                    writing_since.get_or_insert_with(std::time::Instant::now);
+                }
                 if let Some(text) = delta["reasoning_content"].as_str() {
                     answer.reasoning.push_str(text);
                 }
@@ -580,16 +512,5 @@ impl LlamaManager {
         }
 
         Ok(answer)
-    }
-}
-
-impl Drop for LlamaManager {
-    fn drop(&mut self) {
-        self.is_intentional_stop.store(true, Ordering::SeqCst);
-        if let Ok(mut lock) = self.stop_signal.try_lock() {
-            if let Some((tx, _)) = lock.take() {
-                let _ = tx.send(());
-            }
-        }
     }
 }

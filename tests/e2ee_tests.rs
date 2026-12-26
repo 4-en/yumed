@@ -161,6 +161,7 @@ async fn node_talks_to_the_relay_only_encrypted() {
         model_name: None,
         node_type: None,
         pairing_secret: secret.map(Into::into),
+        storage: None,
     };
     assert!(manager.connect(payload(Some("too-short"))).await.is_err());
     manager.connect(payload(None)).await.unwrap();
@@ -169,8 +170,14 @@ async fn node_talks_to_the_relay_only_encrypted() {
     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
     macro_rules! next {
         () => {{
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await;
-            serde_json::from_str::<Value>(msg.unwrap().unwrap().unwrap().to_text().unwrap()).unwrap()
+            loop {
+                let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await;
+                let msg: Value = serde_json::from_str(msg.unwrap().unwrap().unwrap().to_text().unwrap()).unwrap();
+                // Only says whether the model is loaded
+                if msg["type"] != "status" {
+                    break msg;
+                }
+            }
         }};
     }
     let hello = next!();

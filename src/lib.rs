@@ -1,13 +1,20 @@
 pub mod autostart;
 pub mod downloader;
 pub mod e2ee;
+pub mod engine;
+pub mod gguf;
 pub mod hardware;
+pub mod image_models;
 pub mod llama_installer;
 pub mod llama_manager;
 pub mod local_server;
 pub mod models;
 pub mod node_manager;
 pub mod relay_client;
+pub mod sd_installer;
+pub mod sd_manager;
+pub mod sidecar;
+pub mod storage;
 pub mod tools;
 
 pub const DEFAULT_RELAY_URL: &str = "wss://api.yume.host";

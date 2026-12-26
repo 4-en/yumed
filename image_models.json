@@ -1,0 +1,38 @@
+[
+  {
+    "id": "flux2-klein-4b",
+    "name": "FLUX.2 klein 4B",
+    "description": "Very fast and good at most things, also short texts in images",
+    "source": "image:flux2-klein-4b",
+    "download_gb": 5.1,
+    "memory_gb": 7.5,
+    "license": "Apache-2.0",
+    "categories": ["general", "photo", "illustration", "text"],
+    "prompt_style": "natural",
+    "kind": "flux2-klein-4b",
+    "files": {
+      "diffusion": "hf:leejet/FLUX.2-klein-4B-GGUF/flux-2-klein-4b-Q4_0.gguf",
+      "text_encoder": "hf:unsloth/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf",
+      "vae": "hf:black-forest-labs/FLUX.2-klein-4B/vae/diffusion_pytorch_model.safetensors"
+    },
+    "defaults": { "steps": 4, "guidance": 1.0, "sampler": "euler" }
+  },
+  {
+    "id": "z-image-turbo",
+    "name": "Z-Image Turbo",
+    "description": "Realistic photos. Slower than FLUX.2 klein",
+    "source": "image:z-image-turbo",
+    "download_gb": 6.5,
+    "memory_gb": 9.5,
+    "license": "Apache-2.0",
+    "categories": ["general", "photo", "text"],
+    "prompt_style": "natural",
+    "kind": "z-image",
+    "files": {
+      "diffusion": "hf:leejet/Z-Image-Turbo-GGUF/z_image_turbo-Q4_K.gguf",
+      "text_encoder": "hf:unsloth/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf",
+      "vae": "hf:Tongyi-MAI/Z-Image-Turbo/vae/diffusion_pytorch_model.safetensors"
+    },
+    "defaults": { "steps": 8, "guidance": 1.0, "sampler": "euler" }
+  }
+]

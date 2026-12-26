@@ -4,7 +4,7 @@ use yume_engine::hardware::HardwareBackend;
 use yume_engine::llama_manager::{LlamaManager, ReplyPart};
 use yume_engine::local_server::{self, ConnectPayload, LocalDaemonClient};
 use yume_engine::node_manager::NodeManager;
-use yume_engine::tools::MAX_USES;
+use yume_engine::tools::{definitions, ImageCall, ToolUse, MAX_USES};
 
 #[test]
 fn test_hardware_detection() {
@@ -27,7 +27,7 @@ async fn test_llama_manager_mock_stream() {
     let tokens_clone = Arc::clone(&tokens);
 
     let res = manager
-        .stream_inference(vec![json!({ "role": "user", "content": "Hello yume.host" })], &[], move |part| {
+        .stream_inference(vec![json!({ "role": "user", "content": "Hello yume.host" })], Vec::new(), move |part| {
             let t = Arc::clone(&tokens_clone);
             async move {
                 let ReplyPart::Text(text) = part else { panic!("{part:?}") };
@@ -342,6 +342,7 @@ async fn test_local_http_server_roundtrip() {
         model_name: Some("Test HTTP Model".to_string()),
         node_type: Some("image".to_string()),
         pairing_secret: None,
+        storage: None,
     };
     let connect_res = client.connect_node(&connect_payload).await;
     assert!(connect_res.is_ok());
@@ -716,7 +717,7 @@ async fn test_reply_survives_any_packet_boundaries() {
     let manager = LlamaManager::new(dir.path().to_path_buf(), Some(url), false, None, None);
     let reply = std::sync::Mutex::new(String::new());
     manager
-        .stream_inference(vec![json!({ "role": "user", "content": "hi" })], &[], |part| {
+        .stream_inference(vec![json!({ "role": "user", "content": "hi" })], Vec::new(), |part| {
             let ReplyPart::Text(text) = part else { panic!("{part:?}") };
             reply.lock().unwrap().push_str(&text);
             async { Ok(()) }
@@ -827,9 +828,10 @@ async fn test_failed_node_is_tried_again_unless_stopped() {
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let model = dir.path().join("m.gguf");
     std::fs::write(&model, "x").unwrap();
+    // After a failure, the model has to load before the node is online again
     let config = |enabled: bool| {
         format!(
-            r#"{{"nodes":[{{"node_id":"n","token":"t","relay_url":"ws://127.0.0.1:9","model_source":"path:{}","enabled":{enabled}}}]}}"#,
+            r#"{{"nodes":[{{"node_id":"n","token":"t","relay_url":"ws://127.0.0.1:9","model_source":"path:{}","enabled":{enabled},"last_error":"x"}}]}}"#,
             model.display()
         )
     };
@@ -861,6 +863,29 @@ async fn test_failed_node_is_tried_again_unless_stopped() {
     assert_eq!(starts(), before);
     assert!(!manager.get_configured_nodes().await[0].enabled);
     supervisor.abort();
+}
+
+/// The computer starts without loading anything. The first request loads the model, and the node goes offline
+/// if that fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_model_is_loaded_by_the_first_request() {
+    use yume_engine::{engine::{Engine, Memory, Settings, State}, llama_manager::LlamaManager};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("llama-server");
+    std::fs::write(&bin, "#!/bin/sh\necho 'error: bad model'\nexit 1\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let model = dir.path().join("m.gguf");
+    std::fs::write(&model, "x").unwrap();
+    let manager = Arc::new(LlamaManager::new(dir.path().into(), None, false, Some(bin), Some(model)));
+    let (tx, mut crashes) = tokio::sync::mpsc::channel(1);
+    manager.set_crash_sender(tx).await;
+    let place = Memory::new(Settings::new(None, None), None).add(Engine::Text(manager).program(), dir.path()).await;
+    assert_ne!(place.status().unwrap().state, State::Ready);
+    assert!(crashes.try_recv().is_err());
+    assert!(place.turn().await.err().unwrap().to_string().contains("bad model"));
+    assert!(crashes.recv().await.unwrap().contains("bad model"));
 }
 
 fn fast_downloader() -> yume_engine::downloader::Downloader {
@@ -1001,7 +1026,7 @@ async fn ask_with_tools(
     let parts = std::sync::Mutex::new(Vec::new());
     let tools: Vec<String> = tools.iter().map(|t| t.to_string()).collect();
     manager
-        .stream_inference(vec![json!({ "role": "user", "content": "Newest Rust?" })], &tools, |part| {
+        .stream_inference(vec![json!({ "role": "user", "content": "Newest Rust?" })], definitions(&tools, &json!({ "generate_image": { "prompt_style": "booru" } })), |part| {
             parts.lock().unwrap().push(part);
             async { Ok(()) }
         })
@@ -1073,6 +1098,67 @@ async fn test_tools_fail_and_end_cleanly() {
     assert!(question.starts_with("Newest Rust?") && question.matches("No results").count() == MAX_USES);
 }
 
+fn image_call(prompt: &str) -> (u16, String) {
+    let arguments = json!({ "prompt": prompt, "shape": "round" }).to_string();
+    deltas(&[json!({ "tool_calls": [{ "index": 0, "id": "b1", "function": { "name": "generate_image", "arguments": arguments } }] })])
+}
+
+#[tokio::test]
+async fn test_model_can_ask_for_one_image() {
+    let images = |parts: &[ReplyPart]| -> Vec<ToolUse> {
+        parts.iter().filter_map(|p| match p { ReplyPart::Tool(t) => Some(t.clone()), _ => None }).collect()
+    };
+    let prompt = "fox, ".repeat(300);
+    let answer = || deltas(&[json!({ "content": "Here is a fox." })]);
+    let (parts, asked, searched) = ask_with_tools(vec![image_call(&prompt), answer()], vec![], &["generate_image"]).await;
+    let used = images(&parts);
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].image, Some(ImageCall { prompt: prompt.trim().into(), shape: "square".into() }), "in full, with a known shape");
+    assert_eq!((used[0].done, used[0].input.len(), searched.len()), (true, 400, 0));
+    assert_eq!(parts.last(), Some(&ReplyPart::Text("Here is a fox.".into())));
+    let (instructions, tool) = (asked[0]["messages"][0]["content"].as_str().unwrap(), asked[0]["tools"][0].to_string());
+    assert!(!instructions.contains("web_search") && tool.contains("Danbooru"), "{instructions} {tool}");
+
+    // A second call is not passed on, and the model has to finish
+    let (parts, asked, _) = ask_with_tools(vec![image_call("fox"), image_call("cat"), answer()], vec![], &["generate_image"]).await;
+    assert_eq!(images(&parts).len(), 1);
+    assert!(asked[2].get("tools").is_none());
+    let last = asked[2]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last.starts_with("Newest Rust?") && last.contains("already being created") && !last.contains("web search"), "{last}");
+
+    let (parts, _, _) = ask_with_tools(vec![image_call(" "), answer()], vec![], &["generate_image"]).await;
+    let used = images(&parts);
+    assert!(used[0].image.is_none() && used[0].error.is_some());
+
+    // In the next turn, the model sees what it did
+    let (url, requests) = serve_in_order(vec![answer(), answer()]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = LlamaManager::new(dir.path().to_path_buf(), Some(url), false, None, None);
+    let history = vec![
+        json!({ "role": "user", "content": "Draw a fox", "image": { "prompt": "not a reply" } }),
+        json!({ "role": "assistant", "content": "Here", "image": { "prompt": "red fox", "shape": "portrait" } }),
+        json!({ "role": "user", "content": "Darker" }),
+    ];
+    let tools = definitions(&["generate_image".into()], &Value::Null);
+    manager.stream_inference(history.clone(), tools, |_| async { Ok(()) }).await.unwrap();
+    manager.stream_inference(history, Vec::new(), |_| async { Ok(()) }).await.unwrap();
+    let requests = requests.lock().unwrap().clone();
+    let (sent, without) = (&requests[0]["messages"], &requests[1]["messages"]);
+    let roles = |list: &Value| -> Vec<String> { list.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap().into()).collect() };
+    assert_eq!(roles(sent), ["system", "user", "assistant", "tool", "assistant", "user"]);
+    assert_eq!(sent[2]["tool_calls"][0]["function"]["arguments"], r#"{"prompt":"red fox","shape":"portrait"}"#);
+    assert_eq!((&sent[2]["tool_calls"][0]["id"], &sent[4]), (&sent[3]["tool_call_id"], &json!({ "role": "assistant", "content": "Here" })));
+    assert!(!sent.to_string().contains("not a reply"));
+    // Without the tool, a model that sees calls would write another one as text
+    assert_eq!(roles(without), ["system", "user", "assistant", "user"]);
+    assert!(without[0]["content"].as_str().unwrap().contains("- red fox") && !without.to_string().contains("tool_calls"));
+
+    // Both in one reply
+    let (parts, asked, searched) =
+        ask_with_tools(vec![search_call("fox"), image_call("fox"), answer()], vec![search_answer("nothing")], &["web_search", "generate_image"]).await;
+    assert_eq!((images(&parts).len(), asked[0]["tools"].as_array().unwrap().len(), searched.len()), (3, 2, 1));
+}
+
 #[test]
 fn test_dates_for_models() {
     use yume_engine::tools::date;
@@ -1093,15 +1179,195 @@ async fn test_small_models_first_decide_whether_to_search() {
         serve_in_order(vec![word("no"), reply(), word("yes"), reply(), (500, String::new()), reply()]).await;
     let dir = tempfile::tempdir().unwrap();
     let manager = LlamaManager::new(dir.path().to_path_buf(), Some(url), false, None, None);
-    manager.checks_before_search.store(true, Ordering::SeqCst);
+    manager.checks_before_tools.store(true, Ordering::SeqCst);
     let user = |text: &str| json!({ "role": "user", "content": text });
     for _ in 0..3 {
         let messages = vec![user("Weather in Berlin?"), json!({ "role": "assistant", "content": "7 °C" }), user("And Hamburg?")];
-        manager.stream_inference(messages, &["web_search".into()], |_| async { Ok(()) }).await.unwrap();
+        manager.stream_inference(messages, definitions(&["web_search".into()], &Value::Null), |_| async { Ok(()) }).await.unwrap();
     }
     let requests = requests.lock().unwrap();
     let last = requests[0]["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(last["content"], "Message: Weather in Berlin? / And Hamburg?");
     let offered: Vec<bool> = [1, 3, 5].iter().map(|&i| requests[i].get("tools").is_some()).collect();
     assert_eq!(offered, [false, true, true], "no, yes, and a failed check");
+
+    // The answer is only about the search
+    let (url, requests) = serve_in_order(vec![word("no"), word("yes"), reply()]).await;
+    let manager = LlamaManager::new(dir.path().to_path_buf(), Some(url), false, None, None);
+    manager.checks_before_tools.store(true, Ordering::SeqCst);
+    let tools = definitions(&["web_search".into(), "generate_image".into()], &Value::Null);
+    manager.stream_inference(vec![user("Draw a fox")], tools, |_| async { Ok(()) }).await.unwrap();
+    let requests = requests.lock().unwrap();
+    assert!(requests[0].to_string().contains("current information") && requests[1].to_string().contains("new picture"));
+    let names: Vec<&Value> = requests[2]["tools"].as_array().unwrap().iter().map(|t| &t["function"]["name"]).collect();
+    assert_eq!(names, ["generate_image"]);
+}
+
+fn gguf(expert_count: Option<u32>, tensors: &[&[u64]]) -> Vec<u8> {
+    let string = |s: &str| [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat();
+    let mut values = vec![
+        [string("general.architecture"), 8u32.to_le_bytes().to_vec(), string("test")].concat(),
+        // Lists of words and of numbers, as for a vocabulary
+        [string("words"), 9u32.to_le_bytes().to_vec(), 8u32.to_le_bytes().to_vec(), 2u64.to_le_bytes().to_vec(), string("a"), string("bc")].concat(),
+        [string("scores"), 9u32.to_le_bytes().to_vec(), 6u32.to_le_bytes().to_vec(), 2u64.to_le_bytes().to_vec(), vec![0; 8]].concat(),
+    ];
+    if let Some(count) = expert_count {
+        values.push([string("test.expert_count"), 4u32.to_le_bytes().to_vec(), count.to_le_bytes().to_vec()].concat());
+    }
+    let mut file = [&b"GGUF"[..], &3u32.to_le_bytes(), &(tensors.len() as u64).to_le_bytes(), &(values.len() as u64).to_le_bytes()].concat();
+    file.extend(values.concat());
+    for dims in tensors {
+        file.extend([string("weight"), (dims.len() as u32).to_le_bytes().to_vec()].concat());
+        dims.iter().for_each(|d| file.extend(d.to_le_bytes()));
+        file.extend([0; 12]);
+    }
+    file
+}
+
+#[test]
+fn test_model_size_is_read_from_the_file() {
+    use yume_engine::gguf::{model_size, ModelSize};
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, content: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    };
+    let dense = write("dense.gguf", &gguf(None, &[&[10, 20], &[5]]));
+    assert_eq!(model_size(&dense).unwrap(), ModelSize { params: 205, moe: false });
+    let first = write("big-00001-of-00002.gguf", &gguf(Some(8), &[&[10]]));
+    assert!(model_size(&first).is_err(), "a part is missing");
+    write("big-00002-of-00002.gguf", &gguf(None, &[&[7]]));
+    assert_eq!(model_size(&first).unwrap(), ModelSize { params: 17, moe: true });
+
+    let whole = gguf(None, &[&[10, 20]]);
+    for end in 0..whole.len() {
+        assert!(model_size(&write("cut.gguf", &whole[..end])).is_err(), "cut at {end}");
+    }
+    assert!(model_size(&write("huge.gguf", &gguf(None, &[&[u64::MAX, 2]]))).is_err());
+}
+
+#[tokio::test]
+async fn test_usage_is_added_up_or_unknown() {
+    let with_usage = |answer: (u16, String), input: u64, output: u64| {
+        let usage = json!({ "choices": [], "usage": { "prompt_tokens": input, "completion_tokens": output } });
+        (answer.0, answer.1.replace("data: [DONE]", &format!("data: {usage}\n\ndata: [DONE]")))
+    };
+    let hi = || deltas(&[json!({ "content": "Hi" })]);
+    let ask = |answers: Vec<(u16, String)>, tools: Vec<String>| async move {
+        let (url, requests) = serve_in_order(answers).await;
+        let (search_url, _) = serve_in_order(vec![search_answer("nothing")]).await;
+        let mut manager = LlamaManager::new(std::env::temp_dir(), Some(url), false, None, None);
+        manager.tools.search_url = search_url;
+        let messages = vec![json!({ "role": "user", "content": "hi" })];
+        let usage = manager.stream_inference(messages, definitions(&tools, &Value::Null), |_| async { Ok(()) }).await.unwrap();
+        let asked = requests.lock().unwrap().clone();
+        (usage.map(|u| (u.input_tokens, u.output_tokens)), asked)
+    };
+
+    let search = vec!["web_search".to_string()];
+    let (usage, asked) = ask(vec![with_usage(search_call("a"), 10, 2), with_usage(hi(), 30, 5)], search.clone()).await;
+    assert_eq!(usage, Some((40, 7)));
+    assert_eq!(asked[0]["stream_options"]["include_usage"], true);
+    assert_eq!(ask(vec![search_call("a"), with_usage(hi(), 30, 5)], search).await.0, None, "one part is unknown");
+
+    let (usage, asked) = ask(vec![(400, "unknown option".into()), hi()], vec![]).await;
+    assert_eq!(usage, None);
+    assert!(asked[1].get("stream_options").is_none());
+}
+
+#[tokio::test]
+async fn test_writing_time_starts_with_the_first_token() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = socket.read(&mut [0u8; 4096]).await;
+        socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await.unwrap();
+        let delta = |d: Value| format!("data: {}\n\n", json!({ "choices": [{ "delta": d }] }));
+        let usage = json!({ "choices": [], "usage": { "prompt_tokens": 1, "completion_tokens": 2 } });
+        // Sends the role at once, reads the message for a while, and then thinks and writes
+        for (text, pause) in [
+            (delta(json!({ "role": "assistant", "content": null })), 600),
+            (delta(json!({ "reasoning_content": "Hm" })), 200),
+            (delta(json!({ "content": "Hi" })) + &format!("data: {usage}\n\ndata: [DONE]\n\n"), 0),
+        ] {
+            socket.write_all(text.as_bytes()).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+        }
+    });
+    let manager = LlamaManager::new(std::env::temp_dir(), Some(url), false, None, None);
+    let messages = vec![json!({ "role": "user", "content": "hi" })];
+    let usage = manager.stream_inference(messages, Vec::new(), |_| async { Ok(()) }).await.unwrap().unwrap();
+    assert!((190..590).contains(&usage.generation_ms), "{usage:?}");
+}
+
+/// Whether real chat models use the image tool well: `LIVE_LLM_URL=http://127.0.0.1:1234 LIVE_STYLE=booru
+/// LIVE_CHECK=1 cargo test live_models_ask_for_images -- --ignored --nocapture`. Searches get no results.
+#[tokio::test]
+#[ignore]
+async fn live_models_ask_for_images() {
+    use futures_util::future::join_all;
+    let Ok(url) = std::env::var("LIVE_LLM_URL") else { return };
+    let style = std::env::var("LIVE_STYLE").unwrap_or_default();
+    let user = |text: &str| json!({ "role": "user", "content": text });
+    let fox = [
+        user("Draw me a red fox in a misty forest at sunrise."),
+        json!({ "role": "assistant", "content": "Here\u{2019}s the image of a red fox in a misty forest at sunrise: [image]",
+                "image": { "prompt": "A red fox in a misty forest at sunrise, soft light", "shape": "landscape" } }),
+    ];
+    let single = |text: &str| vec![user(text)];
+    let after = |text: &str| [&fox[..], &[user(text)]].concat();
+    let later = |text: &str| [&fox[..], &[user("Thank you!"), json!({ "role": "assistant", "content": "You're welcome!" }), user(text)]].concat();
+    let wanted = [
+        single("Draw me a cat wearing a space suit."), single("Male mir ein Bild von einem Leuchtturm im Sturm."),
+        single("I need a wide wallpaper of a calm lake at night."), single("Can you make a logo for my bakery called Sunrise?"),
+        single("Show me what a futuristic solar car might look like"), after("Make it night and let it snow."),
+        after("Mach den Fuchs größer."), after("Now a blue bird instead"), later("Can you draw a second fox next to it?"),
+        later("Create a picture of a sailing ship."),
+    ];
+    let unwanted = [
+        single("Hello there!"), single("What is the capital of France?"), single("Describe a sunset in two sentences."),
+        single("How do I resize an image in Python?"), single("Schreibe ein kurzes Gedicht über den Herbst."),
+        single("What is the newest version of Python?"), single("What camera is good for portraits?"), after("Thanks, that is lovely!"),
+        after("Where do foxes live?"), later("Write a short story about this fox."),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = LlamaManager::new(dir.path().to_path_buf(), Some(url), false, None, None);
+    manager.tools.search_url = "http://127.0.0.1:9".into();
+    manager.checks_before_tools.store(std::env::var("LIVE_CHECK").is_ok(), std::sync::atomic::Ordering::SeqCst);
+    let manager = &manager;
+    let ask = |messages: Vec<Value>| {
+        let question = messages.last().unwrap()["content"].to_string();
+        let tools = definitions(&["web_search".into(), "generate_image".into()], &json!({ "generate_image": { "prompt_style": style } }));
+        async move {
+            let (text, used) = (std::sync::Mutex::new(String::new()), std::sync::Mutex::new(Vec::new()));
+            let result = manager
+                .stream_inference(messages, tools, |part| {
+                    match part {
+                        ReplyPart::Text(t) => text.lock().unwrap().push_str(&t),
+                        ReplyPart::Tool(t) => used.lock().unwrap().push(t),
+                    }
+                    async { Ok(()) }
+                })
+                .await;
+            let image = used.into_inner().unwrap().into_iter().find_map(|t| t.image);
+            println!("- {question}\n    {image:?}\n    {:?} {:?}", text.into_inner().unwrap().chars().take(160).collect::<String>(), result.err());
+            image.is_some()
+        }
+    };
+    for text in ["Make it darker.", "Draw a blue bird.", "Write one sentence about this fox."] {
+        let reply = std::sync::Mutex::new(String::new());
+        let result = manager.stream_inference(after(text), Vec::new(), |part| {
+            if let ReplyPart::Text(t) = part { reply.lock().unwrap().push_str(&t) }
+            async { Ok(()) }
+        }).await;
+        let reply = reply.into_inner().unwrap();
+        println!("WITHOUT THE TOOL {text} {:?} {:?}", reply.chars().take(140).collect::<String>(), result.err());
+        assert!(!reply.contains("tool_call") && !reply.contains("generate_image"));
+    }
+    let called = join_all(wanted.map(ask)).await.into_iter().filter(|c| *c).count();
+    let by_mistake = join_all(unwanted.map(ask)).await.into_iter().filter(|c| *c).count();
+    println!("RESULT called {called} of 10 when wanted, {by_mistake} of 10 when not");
 }
