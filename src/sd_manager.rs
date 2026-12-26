@@ -1,10 +1,10 @@
-//! Creates images with sd-server from stable-diffusion.cpp.
+//! Creates images and videos with sd-server from stable-diffusion.cpp.
 //!
 //! sd-server can also run scripts and write files. So requests are never passed on: this checks every
 //! value and builds a new request from them.
 
 use crate::e2ee::write_private_file;
-use crate::image_models::{self, Defaults, LocalFiles, Lora, Spec};
+use crate::image_models::{self, Defaults, LocalFiles, Lora, Spec, VideoFormat};
 use crate::sidecar::Sidecar;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::prelude::*;
@@ -30,12 +30,19 @@ pub const MAX_GUIDANCE: f64 = 20.0;
 const MAX_LORAS: usize = 4;
 const MAX_LORA_STRENGTH: f64 = 2.0;
 const MAX_INIT_IMAGE_BYTES: usize = 2_000_000;
+/// A video can have two images, which have to fit into one envelope
+const MAX_FRAME_BYTES: usize = 1_000_000;
 /// Together with a start image, a request still has to fit into an envelope
 const MAX_MASK_BYTES: usize = 200_000;
 const MAX_IMAGE_BYTES: usize = 20_000_000;
 const QUALITY: u32 = 90;
+const MIN_VIDEO_SIDE: u32 = 256;
+const VIDEO_SIDE_STEP: u32 = 32;
+/// So that five seconds fit into the 5 MB that can be saved
+const VIDEO_QUALITY: u32 = 65;
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 const MOCK_IMAGE: &[u8] = include_bytes!("../testdata/mock-image.webp");
+const MOCK_VIDEO: &[u8] = include_bytes!("../testdata/mock-video.webm");
 
 /// What a browser may ask for. Everything but the prompt has a default.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
@@ -59,6 +66,20 @@ pub struct ImageRequest {
     pub strength: Option<f64>,
 }
 
+/// The same for a video. Everything else is decided by the model.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct VideoRequest {
+    pub prompt: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub seconds: Option<u32>,
+    pub seed: Option<u32>,
+    /// The first and the last frame, as base64
+    pub start_image: Option<String>,
+    pub end_image: Option<String>,
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LoraChoice {
@@ -76,6 +97,9 @@ pub struct Options {
     pub max_steps: u32,
     /// The model only works with its own number of steps
     pub fixed_steps: bool,
+    /// Only for nodes that create videos
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoFormat>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -84,12 +108,15 @@ pub struct Progress {
     pub stage: &'static str,
     pub step: u32,
     pub total: u32,
-    /// Images that this node creates first
+    /// Images or videos that this node creates first
     pub ahead: usize,
 }
 
+/// An image, or a video
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
+    /// "webp" or "webm"
+    pub format: &'static str,
     pub data: Vec<u8>,
     pub seed: u32,
     /// How long it took, without waiting for others
@@ -127,8 +154,8 @@ impl Drop for CancelJob {
         if let (Some(request), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
             runtime.spawn(async move {
                 match request.send().await.and_then(|r| r.error_for_status()) {
-                    Ok(_) => info!("Cancelled the image."),
-                    Err(e) => warn!("Could not cancel the image: {e}"),
+                    Ok(_) => info!("Cancelled the image or video."),
+                    Err(e) => warn!("Could not cancel the image or video: {e}"),
                 }
             });
         }
@@ -186,11 +213,16 @@ impl SdManager {
             ("--model", &self.files.checkpoint),
             ("--diffusion-model", &self.files.diffusion),
             ("--llm", &self.files.text_encoder),
+            ("--t5xxl", &self.files.t5xxl),
+            ("--embeddings-connectors", &self.files.connectors),
             ("--vae", &self.files.vae),
         ] {
             if let Some(file) = file {
                 cmd.arg(option).arg(file);
             }
+        }
+        if let Some(video) = &self.spec.video {
+            cmd.args(["--diffusion-fa", "--offload-to-cpu", "--max-vram", &video.max_vram_gb.to_string()]);
         }
         if let Some(sigmas) = &self.spec.sigmas {
             cmd.args(["--sigmas", sigmas]);
@@ -251,10 +283,15 @@ impl SdManager {
                 defaults: self.spec.defaults.clone(),
                 max_steps: MAX_STEPS,
                 fixed_steps: self.spec.sigmas.is_some(),
+                video: self.spec.video.clone(),
             });
         }
-        let options = cached.clone().unwrap_or_default();
-        Ok(Options { max_steps: self.max_steps(is_guest), ..options })
+        let mut options = cached.clone().unwrap_or_default();
+        options.max_steps = self.max_steps(is_guest);
+        if let Some(video) = options.video.as_mut().filter(|_| is_guest) {
+            video.max_seconds = video.seconds;
+        }
+        Ok(options)
     }
 
     /// Creates one image. `on_progress` is called when something changes.
@@ -262,6 +299,17 @@ impl SdManager {
         let seed = request.seed.unwrap_or_else(|| rand::thread_rng().gen());
         let options = self.options(is_guest).await?;
         let body = build_request(&request, seed, &options)?;
+        self.create("img_gen", body, seed, on_progress).await
+    }
+
+    pub async fn generate_video(&self, request: VideoRequest, is_guest: bool, on_progress: impl Fn(Progress)) -> Result<Image> {
+        let seed = request.seed.unwrap_or_else(|| rand::thread_rng().gen());
+        let body = build_video_request(&request, seed, &self.options(is_guest).await?)?;
+        self.create("vid_gen", body, seed, on_progress).await
+    }
+
+    async fn create(&self, job: &str, body: Value, seed: u32, on_progress: impl Fn(Progress)) -> Result<Image> {
+        let is_video = job == "vid_gen";
         let total = body["sample_params"]["sample_steps"].as_u64().unwrap_or(0) as u32;
 
         let ahead = self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -276,16 +324,17 @@ impl SdManager {
                 on_progress(Progress { stage: "sampling", step, total: 3, ahead: 0 });
                 tokio::time::sleep(Duration::from_millis(35)).await;
             }
-            MOCK_IMAGE.to_vec()
+            if is_video { MOCK_VIDEO } else { MOCK_IMAGE }.to_vec()
         } else {
-            self.run_job(&body, total, on_progress).await?
+            self.run_job(job, &body, total, on_progress).await?
         };
-        Ok(Image { data, seed, generation_ms: started.elapsed().as_millis() as u64 })
+        let format = if is_video { "webm" } else { "webp" };
+        Ok(Image { format, data, seed, generation_ms: started.elapsed().as_millis() as u64 })
     }
 
-    async fn run_job(&self, body: &Value, total: u32, on_progress: impl Fn(Progress)) -> Result<Vec<u8>> {
+    async fn run_job(&self, job: &str, body: &Value, total: u32, on_progress: impl Fn(Progress)) -> Result<Vec<u8>> {
         let port = self.port().await?;
-        let response = self.request(reqwest::Method::POST, port, "img_gen").json(body).send().await?;
+        let response = self.request(reqwest::Method::POST, port, job).json(body).send().await?;
         let status = response.status();
         let job: Value = response.json().await.unwrap_or_default();
         let Some(id) = job["id"].as_str().filter(|_| status.is_success()) else {
@@ -309,16 +358,17 @@ impl SdManager {
                 }
                 "completed" => {
                     cancel.0 = None;
-                    let text = job["result"]["images"][0]["b64_json"].as_str().unwrap_or_default();
-                    let data = BASE64_STANDARD.decode(text).context("sd-server sent a damaged image")?;
+                    let result = &job["result"];
+                    let text = result["images"][0]["b64_json"].as_str().or(result["b64_json"].as_str());
+                    let data = BASE64_STANDARD.decode(text.unwrap_or_default()).context("sd-server sent a damaged file")?;
                     if data.is_empty() || data.len() > MAX_IMAGE_BYTES {
-                        bail!("sd-server sent no usable image");
+                        bail!("sd-server sent no usable file");
                     }
                     return Ok(data);
                 }
                 _ => {
                     cancel.0 = None;
-                    bail!("The image could not be created: {}", error_text(&job));
+                    bail!("sd-server could not create it: {}", error_text(&job));
                 }
             }
         }
@@ -440,6 +490,61 @@ pub fn build_request(request: &ImageRequest, seed: u32, options: &Options) -> Re
             bail!("The mask has to be a PNG file of at most 200 KB with the size of the new image");
         }
         body["mask_image"] = json!(mask);
+    }
+    Ok(body)
+}
+
+/// The same for a video.
+pub fn build_video_request(request: &VideoRequest, seed: u32, options: &Options) -> Result<Value> {
+    let (defaults, format) = (&options.defaults, options.video.as_ref());
+    let format = format.ok_or_else(|| anyhow!("This node cannot create videos"))?;
+    let prompt = request.prompt.trim();
+    if prompt.is_empty() {
+        bail!("The prompt is missing");
+    }
+    if prompt.chars().count() > MAX_PROMPT_CHARS {
+        bail!("The prompt is longer than {MAX_PROMPT_CHARS} characters");
+    }
+    let (width, height) = (request.width.unwrap_or(format.width), request.height.unwrap_or(format.height));
+    if ![width, height].iter().all(|s| (MIN_VIDEO_SIDE..=MAX_SIDE).contains(s) && s % VIDEO_SIDE_STEP == 0) {
+        bail!("Width and height have to be multiples of {VIDEO_SIDE_STEP} of at least {MIN_VIDEO_SIDE}");
+    }
+    // Memory and time grow with the number of pixels
+    if width * height > format.width * format.height {
+        bail!("The video is too large. This model can do {}x{}", format.width, format.height);
+    }
+    let seconds = request.seconds.unwrap_or(format.seconds);
+    if !(1..=format.max_seconds).contains(&seconds) {
+        bail!("The video can have 1 to {} seconds", format.max_seconds);
+    }
+    let mut body = json!({
+        "prompt": prompt, "negative_prompt": defaults.negative_prompt, "width": width, "height": height, "seed": seed,
+        "video_frames": format.frames(seconds), "fps": format.fps,
+        "sample_params": {
+            "sample_steps": defaults.steps, "sample_method": defaults.sampler,
+            "guidance": { "txt_cfg": defaults.guidance }
+        },
+        "output_format": "webm", "output_compression": VIDEO_QUALITY,
+    });
+    if let Some(scheduler) = &defaults.scheduler {
+        body["sample_params"]["scheduler"] = json!(scheduler);
+    }
+    if format.vae_tiles {
+        body["vae_tiling_params"] = json!({
+            "enabled": true, "tile_size_w": 256, "tile_size_h": 256, "target_overlap": 0.25
+        });
+    }
+    if request.end_image.is_some() && request.start_image.is_none() {
+        bail!("An end image needs a start image");
+    }
+    for (name, image) in [("init_image", &request.start_image), ("end_image", &request.end_image)] {
+        if let Some(image) = image {
+            let data = BASE64_STANDARD.decode(image).map_err(|_| anyhow!("The start or end image is damaged"))?;
+            if data.len() > MAX_FRAME_BYTES || !is_image(&data) {
+                bail!("Start and end images have to be PNG, JPEG or WebP files of at most 1 MB");
+            }
+            body[name] = json!(image);
+        }
     }
     Ok(body)
 }

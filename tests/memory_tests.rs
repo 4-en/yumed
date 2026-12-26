@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{sleep, timeout, Instant};
-use yume_engine::engine::{Memory, Place, Program, Settings, Space, State};
+use yume_engine::e2ee::unix_now;
+use yume_engine::engine::{describe_minutes, Memory, Pause, Place, Program, Settings, Space, State};
 
 const LOADING: Duration = Duration::from_secs(10);
 /// Much smaller than real models, so that the memory of this computer does not matter
@@ -280,6 +281,64 @@ fn settings_have_limits() {
     assert_eq!(seconds(None, None), (1800, 120));
     assert_eq!(seconds(Some(0), Some(0)), (60, 0));
     assert_eq!(seconds(Some(5), Some(9999)), (300, 300));
-    let status = yume_engine::engine::Status { state: State::Busy, load_time: None, free_at: None };
-    assert_eq!(status.message(), json!({ "type": "status", "state": "busy", "load_seconds": null, "busy_seconds": null }));
+    let status = yume_engine::engine::Status { state: State::Busy, load_time: None, free_at: None, pause: None };
+    assert_eq!(status.message(), json!({ "type": "status", "state": "busy", "load_seconds": null, "busy_seconds": null, "paused_until": null }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_frees_the_memory_at_once() {
+    let computer = Computer::new(10.0);
+    let (a, _) = computer.add("a", 6.0).await;
+    let (b, b_fake) = computer.add("b", 6.0).await;
+    let (ollama, _) = computer.add("ollama", 0.0).await;
+    let turn = a.turn().await.unwrap();
+    let waiting = tokio::spawn({ let b = b.clone(); async move { b.turn().await.map(drop) } });
+    sleep(Duration::from_secs(1)).await;
+
+    let started = Instant::now();
+    computer.memory.pause(Pause { until: None }).await;
+    assert_eq!((computer.log().as_str(), started.elapsed().as_secs()), ("+a -a", 0), "in use, but freed");
+    for place in [&a, &b, &ollama] {
+        assert_eq!(state(place), State::Paused);
+        assert_eq!(place.turn().await.err().unwrap().to_string(), "The owner of this node paused it for now.");
+    }
+    assert!(waiting.await.unwrap().is_err(), "does not wait for hours");
+    assert!(a.explain(anyhow::anyhow!("Connection lost")).to_string().contains("paused"));
+    drop(turn);
+    // New nodes are not tried out
+    b.try_out().await.unwrap();
+    minutes(60).await;
+    assert_eq!(computer.log(), "");
+
+    computer.memory.set_pause(None);
+    assert_eq!((state(&a), state(&b)), (State::Sleeping, State::Sleeping));
+    assert_eq!(a.explain(anyhow::anyhow!("Connection lost")).to_string(), "Connection lost");
+    // Also ends the loading of a model
+    let loading = tokio::spawn({ let b = b.clone(); async move { b.try_out().await } });
+    sleep(LOADING / 2).await;
+    computer.memory.pause(Pause { until: None }).await;
+    loading.await.unwrap().unwrap();
+    computer.memory.set_pause(None);
+    assert_eq!((state(&b), b_fake.starts.load(SeqCst)), (State::Sleeping, 0));
+    assert_eq!(use_it(&b, 1).await, 11);
+}
+
+/// In real time, since the end of a pause is a time of day
+#[tokio::test]
+async fn a_pause_ends_by_itself() {
+    let computer = Computer::new(10.0);
+    let (a, _) = computer.add("a", 6.0).await;
+    let until = unix_now() + 2;
+    computer.memory.pause(Pause { until: Some(until) }).await;
+    let message = a.status().unwrap().message();
+    assert_eq!((&message["state"], &message["paused_until"]), (&json!("paused"), &json!(until)));
+    assert!(a.turn().await.err().unwrap().to_string().ends_with("about 1 min."));
+    // Reported without a request
+    let mut changes = a.changes();
+    while state(&a) == State::Paused || changes.has_changed().unwrap() {
+        timeout(Duration::from_secs(5), changes.changed()).await.expect("nobody was told").unwrap();
+    }
+    assert_eq!((state(&a), a.status().unwrap().message()["paused_until"].is_null()), (State::Sleeping, true));
+    assert!(unix_now() >= until);
+    assert_eq!([5, 60, 125].map(describe_minutes), ["5 min", "1 h", "2 h 5 min"]);
 }

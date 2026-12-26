@@ -105,7 +105,10 @@ pub struct RequestBody {
     /// Asks for an image instead of a reply, see `ImageRequest`
     #[serde(default)]
     pub image: Option<Value>,
-    /// Asks what an image node can do, see `Options`
+    /// Asks for a video, see `VideoRequest`
+    #[serde(default)]
+    pub video: Option<Value>,
+    /// Asks what an image or video node can do, see `Options`
     #[serde(default)]
     pub image_options: bool,
 }
@@ -383,11 +386,11 @@ impl ReplySealer {
         self.seal(client_id, &json!({ "options": options }))
     }
 
-    /// An image in several messages, to be put together in this order.
+    /// An image or video in several messages, to be put together in this order.
     pub fn image<'a>(&'a mut self, client_id: &'a str, image: &'a Image) -> impl Iterator<Item = Result<Value>> + 'a {
         image.data.chunks(IMAGE_PIECE).map(move |piece| {
             let part = json!({ "image": {
-                "format": "webp", "seed": image.seed, "size": image.data.len(), "data": BASE64_STANDARD.encode(piece)
+                "format": image.format, "seed": image.seed, "size": image.data.len(), "data": BASE64_STANDARD.encode(piece)
             } });
             self.seal_padded(client_id, &part, IMAGE_PADDING)
         })

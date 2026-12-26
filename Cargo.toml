@@ -1,6 +1,6 @@
 [package]
 name = "yumed"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 authors = ["yume.host Team"]
 description = "Runs local AI models on your machine and connects them, end-to-end encrypted, to yume.host"
@@ -26,6 +26,9 @@ serde_json = "1.0"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 hex = "0.4"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+ring = "0.17"
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive", "env"] }
 tracing = "0.1"

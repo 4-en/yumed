@@ -58,7 +58,8 @@ impl Autostart {
         Ok(Self { exe: std::env::current_exe()?, args })
     }
 
-    fn command(&self) -> Vec<String> {
+    /// The program and its arguments
+    pub fn command(&self) -> Vec<String> {
         let mut command = vec![self.exe.to_string_lossy().into_owned(), "--service".to_string()];
         command.extend(self.args.iter().cloned());
         command

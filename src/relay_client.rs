@@ -8,6 +8,7 @@ use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -24,6 +25,13 @@ const TOKEN_STEP: u64 = 32;
 
 /// The server gives up after two minutes without a message, so waiting requests send one before that.
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
+
+/// When a node got a request the last time, in Unix time
+static LAST_REQUEST: AtomicI64 = AtomicI64::new(0);
+
+pub fn seconds_since_request() -> i64 {
+    unix_now() - LAST_REQUEST.load(Ordering::Relaxed)
+}
 
 /// What answers the requests of a node
 #[derive(Clone)]
@@ -57,6 +65,12 @@ pub struct RelayClient {
     worker: Worker,
     identity: Arc<NodeIdentity>,
     pairing_secret: watch::Receiver<Option<String>>,
+}
+
+/// What a node should create, as sent by the browser
+enum Creation {
+    Image(Value),
+    Video(Value),
 }
 
 impl RelayClient {
@@ -175,6 +189,7 @@ impl RelayClient {
                 continue;
             }
             running.retain(|_, request| !request.is_finished());
+            LAST_REQUEST.store(unix_now(), Ordering::Relaxed);
             let request_id = client_id.clone();
             let worker = self.worker.clone();
             let secret = self.pairing_secret.borrow().clone();
@@ -267,22 +282,27 @@ impl RelayClient {
             }
         };
 
-        let is_image_request = request.image.is_some() || request.image_options;
+        let is_image_request = request.image.is_some() || request.video.is_some() || request.image_options;
+        let creation = match (request.image, request.video) {
+            (Some(image), _) => Some(Creation::Image(image)),
+            (None, Some(video)) => Some(Creation::Video(video)),
+            _ => None,
+        };
         let result = match &engine {
             Engine::Image(manager) if is_image_request => {
                 // Only the server knows whose node this is. It could lie, but only about this limit.
                 let is_guest = payload["guest"] == true;
-                Self::answer_image(&send, &place, manager, &client_id, request.image, is_guest, &mut reply).await
+                Self::answer_image(&send, &place, manager, &client_id, creation, is_guest, &mut reply).await
             }
             Engine::Text(manager) if !is_image_request => {
                 let tools = tools::definitions(&request.tools, &request.tool_options);
                 let messages = request.messages;
                 Self::answer_text(&send, &place, Arc::clone(manager), &client_id, messages, tools, &mut reply).await
             }
-            Engine::Image(_) => Err(anyhow!("This node creates images and cannot chat")),
-            Engine::Text(_) => Err(anyhow!("This node cannot create images")),
+            Engine::Image(_) => Err(anyhow!("This node creates images or videos and cannot chat")),
+            Engine::Text(_) => Err(anyhow!("This node cannot create images or videos")),
         };
-        if let Err(e) = result {
+        if let Err(e) = result.map_err(|e| place.explain(e)) {
             error!("A request failed: {}", e);
             send(reply.error(&client_id, &e.to_string())?).await?;
         }
@@ -293,13 +313,13 @@ impl RelayClient {
         Ok(())
     }
 
-    /// Creates an image, or tells what the node can do if there is no `request`.
+    /// Creates an image or video, or tells what the node can do if there is no `request`.
     async fn answer_image<F, Fut>(
         send: &F,
         place: &Place,
         manager: &SdManager,
         client_id: &str,
-        request: Option<Value>,
+        request: Option<Creation>,
         is_guest: bool,
         reply: &mut ReplySealer,
     ) -> Result<()>
@@ -310,13 +330,21 @@ impl RelayClient {
         let Some(request) = request else {
             return send(reply.options(client_id, &manager.options(is_guest).await?)?).await;
         };
-        info!("Creating an image for client {}", client_id);
-        let request = serde_json::from_value(request).map_err(|e| anyhow!("The request is not valid: {e}"))?;
+        info!("Creating an image or video for client {}", client_id);
+        let invalid = |e| anyhow!("The request is not valid: {e}");
 
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<Progress>();
         let work = async {
             let _turn = place.turn().await?;
-            manager.generate(request, is_guest, |progress| { let _ = progress_tx.send(progress); }).await
+            let on_progress = |progress| { let _ = progress_tx.send(progress); };
+            match request {
+                Creation::Image(value) => {
+                    manager.generate(serde_json::from_value(value).map_err(invalid)?, is_guest, on_progress).await
+                }
+                Creation::Video(value) => {
+                    manager.generate_video(serde_json::from_value(value).map_err(invalid)?, is_guest, on_progress).await
+                }
+            }
         };
         tokio::pin!(work);
         let mut last = Progress { stage: "waiting", step: 0, total: 0, ahead: 0 };

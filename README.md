@@ -6,29 +6,36 @@
 
 ## Install
 
-**Linux** (Ubuntu 22.04, Debian 12 or similarly recent, Intel/AMD or ARM):
+**Linux and macOS:**
 
 ```bash
-mkdir -p ~/.local/bin && curl -fL https://github.com/4-en/yumed/releases/latest/download/yumed-$(uname -m)-unknown-linux-gnu.tar.gz | tar -xz -C ~/.local/bin ./yumed
-```
-
-**macOS** (Apple Silicon):
-
-```bash
-mkdir -p ~/.local/bin && curl -fL https://github.com/4-en/yumed/releases/latest/download/yumed-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/bin ./yumed
+curl -fsSL https://yume.host/install.sh | sh
 ```
 
 **Windows** (PowerShell):
 
 ```powershell
-$d = "$env:LOCALAPPDATA\yumed"; mkdir -Force $d | Out-Null; if (Test-Path "$d\yumed.exe") { & "$d\yumed.exe" --stop; Wait-Process yumed -Timeout 30 -ErrorAction SilentlyContinue }; curl.exe -fL -o "$d\yumed.zip" https://github.com/4-en/yumed/releases/latest/download/yumed-x86_64-pc-windows-msvc.zip; Expand-Archive -Force "$d\yumed.zip" $d
+irm https://yume.host/install.ps1 | iex
 ```
 
-This puts `yumed` into `~/.local/bin`, or `%LOCALAPPDATA%\yumed` on Windows. If your system does not find `yumed`, use the full path: `~/.local/bin/yumed`, or `& "$env:LOCALAPPDATA\yumed\yumed.exe"` in PowerShell.
+These addresses forward to [install.sh](install.sh) and [install.ps1](install.ps1) of the newest release on GitHub, if you want to read them first. They need no administrator rights, compare the download with its checksum, and put `yumed` into `~/.local/bin`, or `%LOCALAPPDATA%\yumed` on Windows. If your system does not find `yumed`, use the full path: `~/.local/bin/yumed`, or `& "$env:LOCALAPPDATA\yumed\yumed.exe"` in PowerShell.
 
-The downloads are not signed, so macOS and Windows may block them at first if you download them with a browser instead. `SHA256SUMS` on the [release page](https://github.com/4-en/yumed/releases/latest) has their checksums.
+There are downloads for Linux on Intel/AMD and ARM (Ubuntu 22.04, Debian 12 or similarly recent), Macs with Apple Silicon, and 64-bit Windows. It is mainly tested on Linux; on macOS and Windows, only automated tests have run so far. macOS and Windows do not know the developer of `yumed`, so they may block it at first if you download it with a browser instead.
 
-To update, run `yumed --stop`, the same command again, and `yumed`. It is mainly tested on Linux; on macOS and Windows, only automated tests have run so far.
+### Updates
+
+`yumed` looks for a new version once a day and installs it when nobody has used your nodes for 10 minutes. Then it starts again, which takes a few seconds. Your nodes and models are kept.
+
+| Command | |
+| --- | --- |
+| `yumed --update` | Update now. This ends replies that are being written |
+| `yumed --auto-update off` | No longer update by itself, or `on` |
+
+To install without automatic updates, use `curl -fsSL https://yume.host/install.sh | sh -s -- --no-auto-update`. For a certain version, for example to go back to an older one, use `--version 0.5.1` instead, which also turns them off. On Windows, set `$env:YUMED_NO_AUTO_UPDATE = 1` first.
+
+`yumed` only installs updates that are signed with a key that is not stored on GitHub. So even someone who gets access to this repository cannot send a program to your computer that way. The first installation relies on HTTPS and GitHub.
+
+Versions before 0.5.0 cannot update themselves. Run the install command once. If you built `yumed` with cargo, it never updates itself; run the `cargo install` command again.
 
 ### Build it yourself
 
@@ -57,6 +64,8 @@ The first start downloads [llama.cpp](https://github.com/ggml-org/llama.cpp) and
 | `yumed --list` | Show your nodes and their key fingerprints |
 | `yumed --stop` | Stop the daemon, or one node with `--stop <node-id>` |
 | `yumed --start <node-id>` | Start a stopped node |
+| `yumed --pause 3h` | Free the memory for something else, see below. Without a time, until you resume |
+| `yumed --resume` | End a pause early |
 | `yumed --disconnect <node-id>` | Remove a node |
 | `yumed --local-url <url>` | Use a running OpenAI-compatible server, such as Ollama, instead of llama.cpp |
 | `yumed --autostart on` | Start in the background with this computer, or `off` to stop doing that |
@@ -67,6 +76,17 @@ NVIDIA cards and Apple Silicon are used automatically. For NVIDIA you only need 
 ### Memory
 
 Models are only loaded when someone needs them. After 30 minutes without a request, `yumed` unloads them and needs almost no resources. So your nodes can offer more models than fit into memory together: they take turns. A model that was just loaded stays for at least two minutes, so that two people with different models don't make your computer load all the time. After that, it finishes its replies and makes space if another model is waiting.
+
+#### Pause for a game
+
+`yumed --pause 3h` unloads all models at once, also those that are in use, and loads none until the time is over or you run `yumed --resume`. You can also do this on the Nodes page. Your nodes are then shown as paused, with the end of the pause, to everyone you share them with. Storage nodes stay available. A model in a server of your own (`--local-url`) is not unloaded, but gets no new requests.
+
+On Linux, the Nodes page can also pause them automatically:
+
+- **While a game is running:** games started by Steam, and other programs that you add by their file name. `yumed` looks at the names of your running programs every 5 seconds for this.
+- **Whenever you use this computer:** models only run while the screen is locked or nobody is signed in. This needs systemd and a desktop that reports the lock, such as KDE or GNOME.
+
+The models are back two minutes later. `yumed --resume` brings them back at once, until the next game or the next time you unlock the screen. Others only see that the node is paused, not why.
 
 | Environment variable | |
 | --- | --- |
@@ -88,7 +108,7 @@ At least 2 GB of the drive always stay free. The files are encrypted before they
 ## What it does on your computer
 
 - Everything is stored in `~/.yume`: settings, node keys, llama.cpp, models and stored files, unless you chose another folder for those. To uninstall, run `yumed --autostart off` and `yumed --stop`, then delete that folder and the program itself (or run `cargo uninstall yumed` if you built it).
-- It connects to the relay (`wss://api.yume.host`, or another one set with `--relay`) and downloads llama.cpp from GitHub and models from the address you choose, usually Hugging Face.
+- It connects to the relay (`wss://api.yume.host`, or another one set with `--relay`), looks for updates of itself on GitHub unless that is turned off, and downloads llama.cpp from GitHub and models from the address you choose, usually Hugging Face.
 - If you allow it to start automatically, it adds a systemd user service (Linux), a launch agent (macOS) or an entry under `Run` in your part of the registry (Windows).
 - It listens on `127.0.0.1:24848`, so that the web app and the commands above can control it. Browsers may only do so from `https://yume.host` and addresses you add with `--allow-origin`. Other programs on your computer can control it too. Don't use `--host 0.0.0.0` in a network you don't trust.
 

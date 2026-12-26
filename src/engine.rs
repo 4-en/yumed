@@ -2,11 +2,13 @@
 //! for a while or when another model needs the space. So a computer can offer more models than fit into
 //! its memory, and is free for other things while nobody uses them.
 
+use crate::e2ee::unix_now;
 use crate::hardware::{self, System};
 use crate::llama_manager::LlamaManager;
 use crate::sd_manager::SdManager;
 use anyhow::{anyhow, bail, Result};
 use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -22,6 +24,45 @@ use tracing::{info, warn};
 const MEMORY_CHECK: Duration = Duration::from_secs(60);
 /// Parts of a model can stay in the normal memory, so it does not need all of its space
 const ENOUGH: f64 = 0.85;
+
+/// The owner needs the computer for something else, such as a game. No model is loaded meanwhile.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pause {
+    /// In Unix time, so that it also ends on time if the computer was asleep or restarted. Missing: until the
+    /// owner ends it.
+    pub until: Option<i64>,
+}
+
+impl Pause {
+    pub fn is_over(&self) -> bool {
+        self.until.is_some_and(|until| until <= unix_now())
+    }
+
+    /// Rounded up
+    pub fn minutes_left(&self) -> Option<u64> {
+        self.until.map(|until| (until - unix_now()).max(1) as u64).map(|seconds| seconds.div_ceil(60))
+    }
+
+    /// What people see who wanted to use a model
+    fn error(&self) -> anyhow::Error {
+        match self.minutes_left() {
+            Some(minutes) => {
+                let time = describe_minutes(minutes);
+                anyhow!("The owner of this node paused it. It is available again in about {time}.")
+            }
+            None => anyhow!("The owner of this node paused it for now."),
+        }
+    }
+}
+
+/// For example "2 h 5 min"
+pub fn describe_minutes(minutes: u64) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    }
+}
 
 #[derive(Clone)]
 pub enum Engine {
@@ -137,6 +178,8 @@ pub struct Status {
     pub load_time: Option<Duration>,
     /// When a busy node can probably be used, if that is known
     pub free_at: Option<Instant>,
+    /// Only while paused
+    pub pause: Option<Pause>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +190,8 @@ pub enum State {
     Sleeping,
     /// Not in memory, and something else needs the space
     Busy,
+    /// Not available until the owner wants that again
+    Paused,
 }
 
 impl Status {
@@ -155,11 +200,13 @@ impl Status {
             State::Ready => "ready",
             State::Sleeping => "sleeping",
             State::Busy => "busy",
+            State::Paused => "paused",
         };
         let seconds = |time: Duration| time.as_secs_f64().ceil() as u64;
         json!({
             "type": "status", "state": state, "load_seconds": self.load_time.map(seconds),
             "busy_seconds": self.free_at.map(|at| seconds(at.saturating_duration_since(Instant::now()))),
+            "paused_until": self.pause.and_then(|pause| pause.until),
         })
     }
 }
@@ -202,12 +249,24 @@ struct Inner {
     space: Option<Space>,
     /// Memory that no program uses, if that is known, and when it was measured
     free: Option<(Option<f64>, Instant)>,
+    pause: Option<Pause>,
+    /// See activity.rs
+    is_auto_paused: bool,
 }
 
 impl Inner {
     fn next_id(&mut self) -> u64 {
         self.last_id += 1;
         self.last_id
+    }
+
+    fn pause(&self) -> Option<Pause> {
+        self.own_pause().or(self.is_auto_paused.then_some(Pause { until: None }))
+    }
+
+    /// The one that the owner started
+    fn own_pause(&self) -> Option<Pause> {
+        self.pause.filter(|pause| !pause.is_over())
     }
 
     fn slot(&self, id: u64) -> Option<&Slot> {
@@ -279,7 +338,10 @@ impl Inner {
     }
 
     fn status(&self, slot: &Slot, now: Instant) -> Status {
-        let status = |state, free_at| Status { state, load_time: slot.load_time, free_at };
+        let status = |state, free_at| Status { state, load_time: slot.load_time, free_at, pause: None };
+        if let Some(pause) = self.pause() {
+            return Status { pause: Some(pause), ..status(State::Paused, None) };
+        }
         match slot.phase {
             Phase::Loaded => return status(State::Ready, None),
             Phase::Loading => return status(State::Sleeping, None),
@@ -332,6 +394,75 @@ impl Memory {
 
     fn notify(&self) {
         self.changed.send_replace(());
+    }
+
+    pub fn paused(&self) -> Option<Pause> {
+        self.lock().pause()
+    }
+
+    /// Whether a model works, or someone waits for one
+    pub fn is_in_use(&self) -> bool {
+        let inner = self.lock();
+        inner.is_moving() || !inner.queue.is_empty() || inner.slots.iter().any(|s| s.running > 0)
+    }
+
+    pub fn is_auto_paused(&self) -> bool {
+        let inner = self.lock();
+        inner.is_auto_paused && inner.own_pause().is_none()
+    }
+
+    /// Only sets it. For the start, when nothing is loaded yet.
+    pub fn set_pause(&self, pause: Option<Pause>) {
+        self.lock().pause = pause;
+        self.notify();
+    }
+
+    /// Unloads everything at once, and loads nothing until this is over. Replies that are being written fail.
+    /// Returns when the memory is free.
+    pub async fn pause(&self, pause: Pause) {
+        self.set_pause(Some(pause)); // also ends the loading of a model
+        self.unload_all().await;
+    }
+
+    /// The same, but independent of the pauses that the owner starts
+    pub async fn set_auto_pause(&self, is_paused: bool) {
+        {
+            let mut inner = self.lock();
+            if inner.is_auto_paused == is_paused {
+                return;
+            }
+            inner.is_auto_paused = is_paused;
+        }
+        self.notify();
+        if is_paused {
+            self.unload_all().await;
+        }
+    }
+
+    async fn unload_all(&self) {
+        let mut changed = self.changed.subscribe();
+        loop {
+            changed.borrow_and_update();
+            let (unload, is_done) = {
+                let mut inner = self.lock();
+                if inner.pause().is_none() {
+                    return; // already over
+                }
+                let loaded = |s: &&mut Slot| s.phase == Phase::Loaded && !s.program.is_external();
+                let unload: Vec<_> = inner.slots.iter_mut().filter(loaded).map(|slot| {
+                    slot.phase = Phase::Stopping;
+                    (slot.id, Arc::clone(&slot.program))
+                }).collect();
+                let is_done = unload.is_empty() && !inner.is_moving();
+                (unload, is_done)
+            };
+            if !unload.is_empty() {
+                self.unload(unload).await;
+                self.notify();
+            } else if is_done || changed.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Adds a model without loading it.
@@ -394,6 +525,7 @@ impl Memory {
         loaded
             .flat_map(|s| [(s.running == 0).then(|| s.used_at + self.settings.idle), s.held_until])
             .flatten()
+            .chain(inner.pause().and_then(|p| p.until).map(|until| now + Duration::from_secs((until - unix_now()).max(0) as u64)))
             .filter(|at| *at > now)
             .chain([now + MEMORY_CHECK])
             .min()
@@ -440,7 +572,7 @@ impl Memory {
             let inner = self.lock();
             let is_recent = inner.free.is_some_and(|(_, at)| at.elapsed() < MEMORY_CHECK);
             // Only matters for models that are not loaded
-            if is_recent || inner.is_moving() || !inner.slots.iter().any(|s| s.phase == Phase::Asleep && s.gb > 0.0) {
+            if is_recent || inner.is_moving() || inner.pause().is_some() || !inner.slots.iter().any(|s| s.phase == Phase::Asleep && s.gb > 0.0) {
                 return;
             }
             inner.space.is_some_and(|space| space.is_known_card)
@@ -459,6 +591,9 @@ impl Memory {
         let now = Instant::now();
         let mut inner = self.lock();
         let slot = inner.slot(id).ok_or_else(|| anyhow!("The node was stopped"))?;
+        if let Some(pause) = inner.pause() {
+            return Err(pause.error());
+        }
         match slot.phase {
             Phase::Loaded => {
                 if inner.must_yield(slot, ticket, now) {
@@ -511,15 +646,21 @@ impl Memory {
             Ok(port) => tokio::select! {
                 result = program.start(port) => result,
                 _ = removed.changed() => Err(anyhow!("The node was stopped")),
+                pause = self.wait_for_pause() => Err(pause.error()),
             },
             Err(e) => Err(e),
         };
+        let is_unwanted = self.paused().is_some();
+        if is_unwanted {
+            // Before the slot says so, since `pause` waits for that
+            program.stop().await;
+        }
         let is_removed = {
             let mut inner = self.lock();
             inner.free = None;
             let now = Instant::now();
             match inner.slot_mut(id) {
-                Some(slot) if result.is_ok() => {
+                Some(slot) if result.is_ok() && !is_unwanted => {
                     slot.phase = Phase::Loaded;
                     slot.load_time = Some(now - started);
                     slot.held_until = Some(now + self.settings.min_loaded);
@@ -541,6 +682,17 @@ impl Memory {
             warn!("A model could not be loaded: {e:#}");
         }
         result
+    }
+
+    async fn wait_for_pause(&self) -> Pause {
+        let mut changed = self.changed.subscribe();
+        loop {
+            changed.borrow_and_update();
+            if let Some(pause) = self.paused() {
+                return pause;
+            }
+            let _ = changed.changed().await; // cannot fail while this exists
+        }
     }
 }
 
@@ -604,7 +756,12 @@ impl Place {
     /// Loads the model once to see whether it works. Skipped if others would have to wait for that.
     pub async fn try_out(&self) -> Result<()> {
         if self.status().is_some_and(|s| s.state == State::Sleeping) {
-            drop(self.turn().await?);
+            match self.turn().await {
+                Ok(turn) => drop(turn),
+                // Says nothing about the model. It is loaded when someone needs it.
+                Err(_) if self.memory.paused().is_some() => return Ok(()),
+                Err(e) => return Err(e),
+            }
             // Nobody asked for it yet
             if let Some(slot) = self.memory.lock().slot_mut(self.id) {
                 slot.held_until = None;
@@ -617,6 +774,11 @@ impl Place {
     pub fn status(&self) -> Option<Status> {
         let inner = self.memory.lock();
         inner.slot(self.id).map(|slot| inner.status(slot, Instant::now()))
+    }
+
+    /// What went wrong for someone who used the model. Pausing stops its program, which looks like a failure.
+    pub fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        self.memory.paused().map_or(error, |pause| pause.error())
     }
 
     /// Notified when the status may be different.

@@ -1,8 +1,10 @@
+use crate::activity::{self, AutoPause};
 use crate::downloader::{progress, Progress};
+use crate::engine::Pause;
 use crate::hardware::System;
 use crate::image_models::{self, ImageModel};
 use crate::models::{self, Fit, Model};
-use crate::node_manager::NodeManager;
+use crate::node_manager::{NodeManager, UpdateInfo};
 use crate::storage::{self, StorageOptions};
 use anyhow::{anyhow, Result};
 use axum::{
@@ -15,6 +17,7 @@ use axum::{
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,6 +65,13 @@ pub struct StopPayload {
     pub node_id: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PausePayload {
+    /// Missing: until it is resumed
+    #[serde(default)]
+    pub minutes: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ApiResponse {
     pub status: String,
@@ -99,6 +109,18 @@ pub struct NodesResponse {
     /// Whether a node is being started or stopped
     #[serde(default)]
     pub busy: bool,
+    /// Whether the models are paused, and until when
+    #[serde(default)]
+    pub pause: Option<Pause>,
+    /// Older versions cannot do that
+    #[serde(default)]
+    pub can_pause: bool,
+    /// Missing if this is not possible on this system
+    #[serde(default)]
+    pub auto_pause: Option<AutoPause>,
+    /// Whether that is why the models are paused
+    #[serde(default)]
+    pub is_auto_paused: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -203,6 +225,11 @@ pub fn build_router(node_manager: Arc<NodeManager>, extra_origins: &[String]) ->
         .route("/api/stop", post(handle_stop))
         .route("/api/nodes/stop", post(handle_stop))
         .route("/api/disconnect", post(handle_disconnect))
+        .route("/api/pause", post(handle_pause))
+        .route("/api/resume", post(handle_resume))
+        .route("/api/auto-pause", post(handle_auto_pause))
+        .route("/api/update", get(handle_get_update).post(handle_update))
+        .route("/api/auto-update", post(handle_auto_update))
         .route("/api/system", get(handle_system))
         .route("/api/autostart", get(handle_get_autostart).post(handle_set_autostart))
         .layer(cors)
@@ -249,6 +276,10 @@ async fn handle_list_nodes(State(mgr): State<Arc<NodeManager>>) -> Json<NodesRes
         details,
         download: progress(),
         busy: mgr.is_busy(),
+        pause: mgr.paused(),
+        can_pause: true,
+        is_auto_paused: mgr.is_auto_paused(),
+        auto_pause: activity::IS_SUPPORTED.then(|| mgr.auto_pause()),
     })
 }
 
@@ -360,6 +391,57 @@ fn api_error(status: StatusCode, error: impl std::fmt::Display) -> ApiError {
     (status, Json(body))
 }
 
+fn answer(result: Result<String>) -> Result<Json<ApiResponse>, ApiError> {
+    let message = result.map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(ApiResponse { status: "ok".to_string(), message: Some(message), error: None }))
+}
+
+async fn handle_pause(
+    State(mgr): State<Arc<NodeManager>>,
+    Json(payload): Json<PausePayload>,
+) -> Result<Json<ApiResponse>, ApiError> {
+    answer(finish(async move { mgr.pause(payload.minutes).await }).await)
+}
+
+async fn handle_resume(State(mgr): State<Arc<NodeManager>>) -> Result<Json<ApiResponse>, ApiError> {
+    answer(mgr.resume().await)
+}
+
+async fn handle_auto_pause(
+    State(mgr): State<Arc<NodeManager>>,
+    Json(settings): Json<AutoPause>,
+) -> Result<Json<ApiResponse>, ApiError> {
+    answer(mgr.set_auto_pause(settings).map(|_| "Saved".to_string()))
+}
+
+async fn handle_get_update(State(mgr): State<Arc<NodeManager>>) -> Json<UpdateInfo> {
+    Json(mgr.check_update(Duration::from_secs(3600)).await)
+}
+
+/// The version that is being started, or nothing if this one is the newest
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct UpdateResponse {
+    pub version: Option<String>,
+}
+
+async fn handle_update(State(mgr): State<Arc<NodeManager>>) -> Result<Json<UpdateResponse>, ApiError> {
+    let result = finish(async move { mgr.install_update().await }).await;
+    let version = result.map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(UpdateResponse { version }))
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AutoUpdatePayload {
+    pub enabled: bool,
+}
+
+async fn handle_auto_update(
+    State(mgr): State<Arc<NodeManager>>,
+    Json(payload): Json<AutoUpdatePayload>,
+) -> Result<Json<ApiResponse>, ApiError> {
+    answer(mgr.set_auto_update(payload.enabled).map(|_| "Saved".to_string()))
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SuggestedModel {
     #[serde(flatten)]
@@ -375,6 +457,7 @@ pub struct SystemResponse {
     pub models: Vec<SuggestedModel>,
     #[serde(default)]
     pub image_models: Vec<SuggestedImageModel>,
+    pub video_models: Vec<SuggestedImageModel>,
     /// Missing in versions without storage nodes
     #[serde(default)]
     pub storage: Option<StorageInfo>,
@@ -400,15 +483,17 @@ async fn handle_system(State(mgr): State<Arc<NodeManager>>) -> Result<Json<Syste
         .await
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let models = models::all().into_iter().map(|model| SuggestedModel { fit: models::fit(&model, &system), model }).collect();
-    let image_models =
-        image_models::all().into_iter().map(|model| SuggestedImageModel { fit: image_models::fit(&model, &system), model }).collect();
+    let suggest = |models: Vec<ImageModel>| {
+        models.into_iter().map(|model| SuggestedImageModel { fit: image_models::fit(&model, &system), model }).collect()
+    };
+    let (image_models, video_models) = (suggest(image_models::all()), suggest(image_models::videos()));
     let free = (system.free_disk_gb.unwrap_or(0.0) * storage::GB as f64) as u64;
     let nodes = mgr.get_configured_nodes().await;
     let storage = Some(StorageInfo {
         node_id: nodes.into_iter().find(|n| n.node_type.as_deref() == Some(storage::NODE_TYPE)).map(|n| n.node_id),
         suggested_limit_gb: storage::suggested_limit_gb(free),
     });
-    Ok(Json(SystemResponse { image_models, recommended: models::recommend(&system).id, models, system, storage }))
+    Ok(Json(SystemResponse { image_models, video_models, recommended: models::recommend(&system).id, models, system, storage }))
 }
 
 async fn handle_get_autostart(State(mgr): State<Arc<NodeManager>>) -> Json<AutostartState> {
@@ -598,6 +683,48 @@ impl LocalDaemonClient {
                 .error
                 .unwrap_or_else(|| "Failed to disconnect node".to_string())))
         }
+    }
+
+    async fn change_pause(&self, path: &str, body: Value) -> Result<String> {
+        let resp = self.client.post(format!("{}/api/{path}", self.base_url)).json(&body).send().await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(anyhow!("The yumed that is running is too old for this. Restart it with: yumed --stop, then yumed"));
+        }
+        let is_ok = resp.status().is_success();
+        let answer = resp.json::<ApiResponse>().await?;
+        match answer.message.filter(|_| is_ok) {
+            Some(message) => Ok(message),
+            None => Err(anyhow!(answer.error.unwrap_or_else(|| "That did not work".to_string()))),
+        }
+    }
+
+    pub async fn pause(&self, minutes: Option<u64>) -> Result<String> {
+        self.change_pause("pause", json!(PausePayload { minutes })).await
+    }
+
+    pub async fn resume(&self) -> Result<String> {
+        self.change_pause("resume", json!({})).await
+    }
+
+    /// Returns the new version once it runs, or nothing if there is none.
+    pub async fn update(&self) -> Result<Option<String>> {
+        let url = format!("{}/api/update", self.base_url);
+        let resp = self.client.post(url).timeout(Duration::from_secs(600)).send().await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(anyhow!("The yumed that is running is too old for this. Run the install command from https://yume.host/help again"));
+        }
+        if !resp.status().is_success() {
+            let answer = resp.json::<ApiResponse>().await?;
+            return Err(anyhow!(answer.error.unwrap_or_else(|| "The update failed".to_string())));
+        }
+        let Some(version) = resp.json::<UpdateResponse>().await?.version else { return Ok(None) };
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if self.get_health().await.is_ok_and(|health| health.version == version) {
+                return Ok(Some(version));
+            }
+        }
+        Err(anyhow!("yumed {version} was installed, but does not answer. Start it with: yumed"))
     }
 
     pub async fn stop_daemon(&self) -> Result<String> {

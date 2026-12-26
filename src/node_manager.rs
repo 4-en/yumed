@@ -1,17 +1,19 @@
+use crate::activity::{self, AutoPause, Watcher};
 use crate::autostart::Autostart;
 use crate::downloader::Downloader;
-use crate::engine::{self, Engine, Memory, Settings};
+use crate::engine::{self, describe_minutes, Engine, Memory, Pause, Settings};
 use crate::image_models;
-use crate::e2ee::{parse_pairing_secret, write_private_file, NodeIdentity};
+use crate::e2ee::{parse_pairing_secret, unix_now, write_private_file, NodeIdentity};
 use crate::hardware::System;
 use crate::llama_installer::LlamaInstaller;
 use crate::llama_manager::LlamaManager;
 use crate::local_server::ConnectPayload;
 use crate::models;
-use crate::relay_client::{RelayClient, Worker};
+use crate::relay_client::{seconds_since_request, RelayClient, Worker};
 use crate::sd_installer;
 use crate::sd_manager::{self, SdManager};
 use crate::storage::{self, Storage, StorageOptions};
+use crate::update::{self, Updater};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -39,6 +41,31 @@ pub struct DaemonConfig {
     /// Whether the user was asked about starting yumed automatically
     #[serde(default)]
     pub autostart_asked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<Pause>,
+    #[serde(default)]
+    pub auto_pause: AutoPause,
+    /// Not set if yumed was not installed with the script, for example while developing it. Then it stays off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct UpdateInfo {
+    pub current: String,
+    /// Only if there is a newer version
+    pub latest: Option<String>,
+    /// Whether it is installed without asking
+    pub auto: bool,
+    /// Why the last attempt failed
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct UpdateState {
+    latest: Option<String>,
+    checked_at: Option<Instant>,
+    error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -84,32 +111,52 @@ pub struct NodeManager {
     pub default_relay_url: Option<String>,
     active_nodes: Arc<Mutex<HashMap<String, ActiveNode>>>,
     memory: Arc<Memory>,
+    /// Notices when the owner needs the computer
+    watcher: std::sync::Mutex<Watcher>,
+    auto_pause: watch::Sender<AutoPause>,
     /// Held while a node is started, stopped or removed. Starting can include long downloads, during
     /// which `active_nodes` must stay free so that status requests are answered.
     changing_nodes: Mutex<()>,
     pub downloader: Downloader,
     /// Asks the main program to exit
     pub shutdown: tokio::sync::Notify,
+    /// Asks the main program to start again, as the version that was just installed
+    pub restart: tokio::sync::Notify,
+    update: Mutex<UpdateState>,
     pub autostart: Option<Autostart>,
+    pub updater: Option<Updater>,
 }
 
 /// How long to wait before the first new attempt to start a node, doubled after each failure
 pub const RETRY_DELAY: Duration = Duration::from_secs(30);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(600);
+const UPDATE_CHECK: Duration = Duration::from_secs(24 * 3600);
+/// Updates that nobody asked for wait until there was no request for this long
+const UPDATE_QUIET_SECONDS: i64 = 600;
+const MAX_PAUSE_MINUTES: u64 = 7 * 24 * 60;
 
 impl NodeManager {
     pub fn new(work_dir: PathBuf, mock_mode: bool, local_api_url: Option<String>) -> Self {
+        let memory = Memory::new(Settings::from_env(), None);
+        // A restart does not end a pause
+        let config = Self::load_config_file(&work_dir.join("config.json"));
+        memory.set_pause(config.pause);
         Self {
             work_dir,
             mock_mode,
             local_api_url,
             default_relay_url: None,
             active_nodes: Arc::new(Mutex::new(HashMap::new())),
-            memory: Memory::new(Settings::from_env(), None),
+            memory,
+            watcher: Default::default(),
+            auto_pause: watch::Sender::new(config.auto_pause),
             changing_nodes: Mutex::new(()),
             downloader: Downloader::new(),
             shutdown: tokio::sync::Notify::new(),
+            restart: tokio::sync::Notify::new(),
+            update: Default::default(),
             autostart: None,
+            updater: None,
         }
     }
 
@@ -119,6 +166,167 @@ impl NodeManager {
 
     pub fn is_busy(&self) -> bool {
         self.changing_nodes.try_lock().is_err()
+    }
+
+    pub fn paused(&self) -> Option<Pause> {
+        self.memory.paused()
+    }
+
+    pub fn is_auto_paused(&self) -> bool {
+        self.memory.is_auto_paused()
+    }
+
+    /// Frees the memory at once and keeps it free. Storage nodes stay available, since they need almost nothing.
+    /// Does not wait for a node that is being started, which can take long.
+    pub async fn pause(&self, minutes: Option<u64>) -> Result<String> {
+        if minutes.is_some_and(|m| !(1..=MAX_PAUSE_MINUTES).contains(&m)) {
+            return Err(anyhow!("A pause can last from 1 minute to 7 days"));
+        }
+        let pause = Pause { until: minutes.map(|m| unix_now() + m as i64 * 60) };
+        self.save_pause(Some(pause))?;
+        self.memory.pause(pause).await;
+        let msg = match minutes {
+            Some(minutes) => format!("Models are paused for {}.", describe_minutes(minutes)),
+            None => "Models are paused until you resume them.".to_string(),
+        };
+        info!("{}", msg);
+        Ok(msg)
+    }
+
+    /// Also ends an automatic pause, until the owner needs the computer the next time.
+    pub async fn resume(&self) -> Result<String> {
+        self.save_pause(None)?;
+        self.watcher().overrule();
+        self.memory.set_pause(None);
+        self.memory.set_auto_pause(false).await;
+        let msg = "Models are available again. They are loaded when someone needs them.";
+        info!("{}", msg);
+        Ok(msg.to_string())
+    }
+
+    fn watcher(&self) -> std::sync::MutexGuard<'_, Watcher> {
+        self.watcher.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn auto_pause(&self) -> AutoPause {
+        self.auto_pause.borrow().clone()
+    }
+
+    pub fn set_auto_pause(&self, settings: AutoPause) -> Result<()> {
+        if !activity::IS_SUPPORTED && settings.mode != activity::Mode::Off {
+            return Err(anyhow!("Pausing automatically only works on Linux for now"));
+        }
+        let settings = settings.checked()?;
+        let path = self.config_path();
+        let mut config = Self::load_config_file(&path);
+        config.auto_pause = settings.clone();
+        Self::save_config_file(&path, &config)?;
+        self.auto_pause.send_replace(settings);
+        Ok(())
+    }
+
+    /// Pauses the models while the owner needs the computer, if that is wanted. Never returns.
+    pub async fn watch_activity(&self) {
+        let mut settings = self.auto_pause.subscribe();
+        loop {
+            let current = settings.borrow_and_update().clone();
+            if current.mode == activity::Mode::Off {
+                *self.watcher() = Watcher::default();
+                self.memory.set_auto_pause(false).await;
+                let _ = settings.changed().await; // costs nothing until then
+                continue;
+            }
+            let is_needed = tokio::task::spawn_blocking(move || current.is_needed()).await.unwrap_or(false);
+            let is_paused = self.watcher().update(is_needed, tokio::time::Instant::now());
+            self.memory.set_auto_pause(is_paused).await;
+            tokio::select! {
+                _ = tokio::time::sleep(activity::CHECK_INTERVAL) => {}
+                // Without the time that a pause lasts longer: that was for the old settings
+                _ = settings.changed() => *self.watcher() = Watcher::default(),
+            }
+        }
+    }
+
+    fn updater(&self) -> Result<&Updater> {
+        self.updater.as_ref().ok_or_else(|| anyhow!("Updates are not available"))
+    }
+
+    fn auto_update(&self) -> bool {
+        Self::load_config_file(&self.config_path()).auto_update.unwrap_or(false)
+    }
+
+    pub fn set_auto_update(&self, enabled: bool) -> Result<()> {
+        let path = self.config_path();
+        let mut config = Self::load_config_file(&path);
+        config.auto_update = Some(enabled);
+        Self::save_config_file(&path, &config)
+    }
+
+    /// Looks for a newer version, unless that was done a short time ago.
+    pub async fn check_update(&self, max_age: Duration) -> UpdateInfo {
+        let mut state = self.update.lock().await;
+        if state.checked_at.is_none_or(|at| at.elapsed() >= max_age) {
+            state.checked_at = Some(Instant::now());
+            let result = async { self.updater()?.check().await }.await;
+            match result {
+                Ok(latest) => (state.latest, state.error) = (latest, None),
+                Err(e) => state.error = Some(format!("Could not look for updates: {e:#}")),
+            }
+        }
+        UpdateInfo {
+            current: update::CURRENT.to_string(),
+            latest: state.latest.clone(),
+            auto: self.auto_update(),
+            error: state.error.clone(),
+        }
+    }
+
+    /// Installs the newest version and starts it a moment later, which ends replies that are being written.
+    /// Returns nothing if there is no newer one.
+    pub async fn install_update(&self) -> Result<Option<String>> {
+        let info = self.check_update(Duration::ZERO).await;
+        let Some(version) = info.latest else {
+            return info.error.map_or(Ok(None), |e| Err(anyhow!(e)));
+        };
+        // Downloads would start again, and the programs of other nodes could be left running
+        let _changing = self.changing_nodes.try_lock().map_err(|_| anyhow!("A node is being started. Try again when that is done"))?;
+        let mut state = self.update.lock().await;
+        info!("Installing yumed {}...", version);
+        if let Err(e) = self.updater()?.install(&version).await {
+            state.error = Some(format!("{e:#}"));
+            return Err(e);
+        }
+        // Not twice, if it was asked for twice
+        state.latest = None;
+        self.restart.notify_one();
+        Ok(Some(version))
+    }
+
+    /// Installs updates when nobody uses this computer's nodes, if that is wanted. Never returns.
+    pub async fn keep_updated(&self, first_delay: Duration) {
+        let mut wait = first_delay;
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = Duration::from_secs(10 * 60);
+            if !self.auto_update() || self.check_update(UPDATE_CHECK).await.latest.is_none() {
+                continue;
+            }
+            let is_quiet = seconds_since_request() >= UPDATE_QUIET_SECONDS && !self.memory.is_in_use() && !self.is_busy();
+            if !is_quiet {
+                continue;
+            }
+            if let Err(e) = self.install_update().await {
+                warn!("The update failed: {e:#}");
+                wait = UPDATE_CHECK;
+            }
+        }
+    }
+
+    fn save_pause(&self, pause: Option<Pause>) -> Result<()> {
+        let path = self.config_path();
+        let mut config = Self::load_config_file(&path);
+        config.pause = pause;
+        Self::save_config_file(&path, &config)
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -313,15 +521,19 @@ impl NodeManager {
         Ok(Engine::Text(manager))
     }
 
-    /// The same for images, with stable-diffusion.cpp.
+    /// The same for images and videos, with stable-diffusion.cpp.
     async fn prepare_image_model(
         &self,
         model_source: Option<&str>,
+        is_video: bool,
         node_dir: &Path,
         crash_tx: tokio::sync::mpsc::Sender<String>,
     ) -> Result<Engine> {
-        let recommended = image_models::recommend().source;
+        let recommended = if is_video { image_models::recommend_video() } else { image_models::recommend() }.source;
         let spec = image_models::Spec::parse(model_source.filter(|s| *s != models::AUTOMATIC).unwrap_or(&recommended))?;
+        if spec.video.is_some() != is_video {
+            return Err(anyhow!("This model does not fit the type of the node"));
+        }
         let (mut bin_path, mut files) = Default::default();
         if !self.mock_mode {
             bin_path = sd_installer::ensure_installed(&self.work_dir)
@@ -462,7 +674,7 @@ impl NodeManager {
             parse_pairing_secret(secret)?;
         }
 
-        if let Some(other) = node_type.as_deref().filter(|t| !matches!(*t, "llm" | "image" | storage::NODE_TYPE)) {
+        if let Some(other) = node_type.as_deref().filter(|t| !matches!(*t, "llm" | "image" | "video" | storage::NODE_TYPE)) {
             return Err(anyhow!("This version of yumed does not support nodes of the type '{}'", other));
         }
 
@@ -536,7 +748,8 @@ impl NodeManager {
         let final_node_type = node_type
             .or_else(|| existing_node.as_ref().and_then(|n| n.node_type.clone()))
             .or_else(|| Some("llm".to_string()));
-        let is_image = final_node_type.as_deref() == Some("image");
+        let is_video = final_node_type.as_deref() == Some("video");
+        let is_image = is_video || final_node_type.as_deref() == Some("image");
 
         let known_source = existing_node.as_ref().and_then(|n| n.model_source.clone());
         let mut final_model_source = match model_source {
@@ -546,7 +759,7 @@ impl NodeManager {
         };
         if !self.mock_mode && final_model_source.as_deref() == Some(models::AUTOMATIC) {
             let (name, source) = if is_image {
-                let model = image_models::recommend();
+                let model = if is_video { image_models::recommend_video() } else { image_models::recommend() };
                 (model.name, model.source)
             } else {
                 let model = models::recommend(&System::detect(&self.work_dir));
@@ -622,7 +835,7 @@ impl NodeManager {
             Some(storage) => storage.map(Worker::Storage),
             None => {
                 let engine = if is_image {
-                    self.prepare_image_model(final_model_source.as_deref(), &node_dir, crash_tx).await
+                    self.prepare_image_model(final_model_source.as_deref(), is_video, &node_dir, crash_tx).await
                 } else {
                     self.prepare_llama(final_model_source.as_deref(), crash_tx).await
                 };

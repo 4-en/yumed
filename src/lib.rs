@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod autostart;
 pub mod downloader;
 pub mod e2ee;
@@ -16,5 +17,6 @@ pub mod sd_manager;
 pub mod sidecar;
 pub mod storage;
 pub mod tools;
+pub mod update;
 
 pub const DEFAULT_RELAY_URL: &str = "wss://api.yume.host";

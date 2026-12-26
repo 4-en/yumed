@@ -1371,3 +1371,78 @@ async fn live_models_ask_for_images() {
     let by_mistake = join_all(unwanted.map(ask)).await.into_iter().filter(|c| *c).count();
     println!("RESULT called {called} of 10 when wanted, {by_mistake} of 10 when not");
 }
+
+#[tokio::test]
+async fn test_pause_through_the_local_server_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |port| {
+        let manager = Arc::new(NodeManager::new(dir.path().into(), true, None));
+        let server = Arc::clone(&manager);
+        tokio::spawn(async move { local_server::run_local_server("127.0.0.1", port, server, &[]).await.unwrap() });
+        (manager, LocalDaemonClient::new(port))
+    };
+    let (_first, client) = start(48497);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(client.list_nodes().await.unwrap().pause.is_none());
+    assert_eq!(client.pause(Some(90)).await.unwrap(), "Models are paused for 1 h 30 min.");
+    for wrong in [0, 7 * 24 * 60 + 1] {
+        assert!(client.pause(Some(wrong)).await.unwrap_err().to_string().contains("7 days"));
+    }
+    let pause = client.list_nodes().await.unwrap().pause;
+    assert!(pause.is_some());
+
+    let (second, client) = start(48498);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(client.list_nodes().await.unwrap().pause, pause);
+    client.resume().await.unwrap();
+    assert!(client.list_nodes().await.unwrap().pause.is_none());
+    client.pause(None).await.unwrap();
+    assert_eq!(second.paused().unwrap().until, None);
+    client.resume().await.unwrap();
+    assert!(!std::fs::read_to_string(second.config_path()).unwrap().contains("\"pause\""));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_models_are_paused_while_a_chosen_program_runs() {
+    use yume_engine::activity::{AutoPause, Mode};
+    let dir = tempfile::tempdir().unwrap();
+    // Under a name that nothing else has
+    let game = dir.path().join("yume-test-game");
+    std::fs::copy("/bin/sleep", &game).unwrap();
+    let manager = Arc::new(NodeManager::new(dir.path().into(), true, None));
+    let watching = Arc::clone(&manager);
+    tokio::spawn(async move { watching.watch_activity().await });
+    let wait_until = |is_paused| {
+        let manager = Arc::clone(&manager);
+        async move {
+            for _ in 0..80 {
+                if manager.paused().is_some() == is_paused {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("still {:?}", manager.paused());
+        }
+    };
+    let settings = AutoPause { mode: Mode::Games, programs: vec![game.display().to_string()] };
+    let mut process = tokio::process::Command::new(&game).arg("60").kill_on_drop(true).spawn().unwrap();
+    assert!(manager.paused().is_none());
+    manager.set_auto_pause(settings).unwrap();
+    wait_until(true).await;
+    assert!(manager.is_auto_paused());
+    manager.resume().await.unwrap();
+    assert!(manager.paused().is_none());
+    // The owner's own pause is independent of it
+    manager.pause(Some(5)).await.unwrap();
+    assert!(!manager.is_auto_paused());
+    assert!(manager.paused().unwrap().until.is_some());
+    manager.resume().await.unwrap();
+    // Saving the settings again starts anew
+    manager.set_auto_pause(manager.auto_pause()).unwrap();
+    wait_until(true).await;
+    assert_eq!(NodeManager::new(dir.path().into(), true, None).auto_pause().programs, ["yume-test-game"]);
+    manager.set_auto_pause(AutoPause::default()).unwrap();
+    wait_until(false).await;
+    process.kill().await.unwrap();
+}

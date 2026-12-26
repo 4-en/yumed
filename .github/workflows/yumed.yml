@@ -97,6 +97,38 @@ jobs:
             tar -czf "$RUNNER_TEMP/dist/yumed-${{ matrix.target }}.tar.gz" -C "$out" .
           fi
 
+      - name: Install with the script
+        env:
+          YUME_PORT: 24850
+          YUMED_RELEASES: http://127.0.0.1:8123
+        run: |
+          export YUME_WORK_DIR=$RUNNER_TEMP/script-work YUMED_INSTALL_DIR=$RUNNER_TEMP/script-bin
+          serve=$RUNNER_TEMP/serve/latest/download
+          mkdir -p "$serve"
+          cp "$RUNNER_TEMP"/dist/* "$serve"
+          (cd "$serve" && { sha256sum yumed-* 2>/dev/null || shasum -a 256 yumed-*; } | sed 's/ \*/  /' >SHA256SUMS && cat SHA256SUMS)
+          python=$(command -v python3 || command -v python)
+          "$python" -m http.server 8123 --bind 127.0.0.1 --directory "$RUNNER_TEMP/serve" &
+          sleep 2
+          install() {
+            if [ "$RUNNER_OS" = Windows ]; then
+              "$1" -NoProfile -ExecutionPolicy Bypass -Command "Get-Content -Raw install.ps1 | Invoke-Expression"
+            else
+              sh <install.sh
+            fi
+          }
+          install powershell
+          grep '"auto_update": true' "$YUME_WORK_DIR/config.json"
+          # Again while it runs
+          "$YUMED_INSTALL_DIR/yumed" --mock --relay ws://127.0.0.1:9 &
+          for _ in {1..20}; do "$YUMED_INSTALL_DIR/yumed" --list | grep -q 'is running' && break; sleep 1; done
+          "$YUMED_INSTALL_DIR/yumed" --auto-update off
+          install pwsh | tee install.log
+          grep 'Start it again' install.log
+          grep '"auto_update": false' "$YUME_WORK_DIR/config.json"
+          "$YUMED_INSTALL_DIR/yumed" --list | grep 'not currently running'
+          kill %1
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yumed-${{ matrix.target }}
@@ -112,6 +144,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -125,5 +161,5 @@ jobs:
           cd dist
           sha256sum yumed-* | tee SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "yumed ${TAG#v}" \
-            --notes "Beta. The downloads are not signed. Compare them with SHA256SUMS, or build yumed yourself as described in the README." \
-            yumed-* SHA256SUMS
+            --notes "Beta. Not signed yet: run scripts/sign-release.sh ${TAG#v} before publishing this." \
+            yumed-* SHA256SUMS ../install.sh ../install.ps1

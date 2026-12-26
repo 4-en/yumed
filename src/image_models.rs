@@ -1,4 +1,4 @@
-//! Image models: the suggested ones, and descriptions of the owner's own files.
+//! Image and video models: the suggested ones, and descriptions of the owner's own files.
 
 use crate::downloader::Downloader;
 use crate::hardware::System;
@@ -13,6 +13,7 @@ use tracing::{info, warn};
 
 /// Ordered by how much they are recommended.
 const MODELS: &str = include_str!("../image_models.json");
+const VIDEO_MODELS: &str = include_str!("../video_models.json");
 
 pub const CATEGORIES: [&str; 7] = ["general", "photo", "anime", "illustration", "text", "design", "pixel_art"];
 pub const PROMPT_STYLES: [&str; 3] = ["natural", "keywords", "booru"];
@@ -27,6 +28,12 @@ pub struct Files {
     pub diffusion: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_encoder: Option<String>,
+    /// The text encoder of Wan
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t5xxl: Option<String>,
+    /// Connects the text encoder of LTX with its model
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connectors: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vae: Option<String>,
 }
@@ -71,6 +78,45 @@ pub struct ImageModel {
     pub kind: String,
     pub files: Files,
     pub defaults: Defaults,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigmas: Option<String>,
+    /// Only for models that create videos
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoFormat>,
+}
+
+/// Which videos suit a model
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct VideoFormat {
+    /// Of a landscape video. Upright ones have them swapped.
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Used if a request does not say it, and the most that others can ask for
+    pub seconds: u32,
+    pub max_seconds: u32,
+    /// The number of frames is a multiple of this, plus one
+    pub frame_step: u32,
+    /// The model stays in the normal memory, and parts of up to this size are moved to the graphics card.
+    /// That is a bit slower, but needs less than half of its memory.
+    pub max_vram_gb: u32,
+    /// Needs less memory at the end. LTX creates black videos with it.
+    #[serde(default)]
+    pub vae_tiles: bool,
+}
+
+impl VideoFormat {
+    pub fn frames(&self, seconds: u32) -> u32 {
+        (seconds * self.fps).next_multiple_of(self.frame_step) + 1
+    }
+}
+
+pub fn videos() -> Vec<ImageModel> {
+    serde_json::from_str(VIDEO_MODELS).expect("video_models.json is checked by a test")
+}
+
+pub fn recommend_video() -> ImageModel {
+    videos().swap_remove(0)
 }
 
 pub fn all() -> Vec<ImageModel> {
@@ -101,10 +147,11 @@ pub struct Spec {
     pub lora_dir: Option<PathBuf>,
     /// Only known for suggested models
     pub memory_gb: Option<f64>,
+    pub video: Option<VideoFormat>,
 }
 
 impl Spec {
-    /// Reads the source of a node: `image:<id>` for a suggested model, one checkpoint, or several
+    /// Reads the source of a node: `image:<id>` or `video:<id>` for a suggested model, one checkpoint, or several
     /// settings such as `diffusion=hf:...;text_encoder=path:...;vae=...;steps=8;guidance=1`.
     pub fn parse(source: &str) -> Result<Self> {
         let source = source.trim();
@@ -112,10 +159,15 @@ impl Spec {
         let mut settings = source.split(';').map(str::trim).filter(|s| !s.is_empty()).peekable();
         let is_setting = |s: &str| s.split_once('=').is_some_and(|(k, _)| k.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
         if let Some(first) = settings.next_if(|s| !is_setting(s)) {
-            if let Some(id) = first.strip_prefix("image:") {
-                let model = all().into_iter().find(|m| m.id == id).ok_or_else(|| {
-                    anyhow!("This version of yumed does not know the image model '{id}'. Please update it")
+            let suggested = [("image:", all as fn() -> Vec<ImageModel>), ("video:", videos)]
+                .into_iter()
+                .find_map(|(prefix, models)| Some((first.strip_prefix(prefix)?, models)));
+            if let Some((id, models)) = suggested {
+                let model = models().into_iter().find(|m| m.id == id).ok_or_else(|| {
+                    anyhow!("This version of yumed does not know the model '{id}'. Please update it")
                 })?;
+                spec.sigmas = model.sigmas;
+                spec.video = model.video;
                 spec.files = model.files;
                 spec.defaults = model.defaults;
                 spec.kind = Some(model.kind);
@@ -167,12 +219,14 @@ pub struct LocalFiles {
     pub checkpoint: Option<PathBuf>,
     pub diffusion: Option<PathBuf>,
     pub text_encoder: Option<PathBuf>,
+    pub t5xxl: Option<PathBuf>,
+    pub connectors: Option<PathBuf>,
     pub vae: Option<PathBuf>,
 }
 
 impl LocalFiles {
     pub fn all(&self) -> impl Iterator<Item = &PathBuf> {
-        [&self.checkpoint, &self.diffusion, &self.text_encoder, &self.vae].into_iter().flatten()
+        [&self.checkpoint, &self.diffusion, &self.text_encoder, &self.t5xxl, &self.connectors, &self.vae].into_iter().flatten()
     }
 }
 
@@ -183,6 +237,8 @@ pub async fn download(files: &Files, work_dir: &Path, downloader: &Downloader) -
         (&files.checkpoint, &mut local.checkpoint),
         (&files.diffusion, &mut local.diffusion),
         (&files.text_encoder, &mut local.text_encoder),
+        (&files.t5xxl, &mut local.t5xxl),
+        (&files.connectors, &mut local.connectors),
         (&files.vae, &mut local.vae),
     ] {
         if let Some(source) = source {

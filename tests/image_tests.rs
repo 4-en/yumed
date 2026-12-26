@@ -15,7 +15,7 @@ use yume_engine::image_models::{self, Lora, Spec};
 use yume_engine::models::Fit;
 use yume_engine::node_manager::NodeManager;
 use yume_engine::sd_installer;
-use yume_engine::sd_manager::{build_request, ImageRequest, Options, MAX_STEPS};
+use yume_engine::sd_manager::{build_request, build_video_request, ImageRequest, Options, VideoRequest, MAX_STEPS};
 
 /// Plays the server and the browser for one node.
 struct Browser {
@@ -115,7 +115,7 @@ fn image(parts: &[Value]) -> Vec<u8> {
     let data: Vec<u8> = pieces.flat_map(|p| BASE64_STANDARD.decode(p).unwrap()).collect();
     let size = parts.iter().find_map(|p| p["image"]["size"].as_u64()).unwrap_or_else(|| panic!("no image: {parts:?}"));
     assert_eq!(data.len() as u64, size);
-    assert!(data.starts_with(b"RIFF") && &data[8..12] == b"WEBP");
+    assert!(data.starts_with(b"\x1a\x45\xdf\xa3") || (data.starts_with(b"RIFF") && &data[8..12] == b"WEBP"));
     data
 }
 
@@ -243,8 +243,76 @@ fn requests_are_checked_and_rebuilt() {
     assert_eq!(build_request(&request, 1, &fixed).unwrap()["sample_params"]["sample_steps"], 24);
 }
 
+#[tokio::test]
+async fn video_node_answers_encrypted_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(NodeManager::new(dir.path().into(), true, None));
+    let mut browser = Browser::connect(&manager, "video", "video", None).await;
+    let (parts, _) = browser.ask(json!({ "image_options": true }), true).await;
+    let video = &parts[0]["options"]["video"];
+    assert_eq!(video["max_seconds"], video["seconds"], "guests get shorter videos");
+
+    let (parts, seen) = browser.ask(json!({ "video": { "prompt": "a secret fox" } }), false).await;
+    assert!(image(&parts).starts_with(b"\x1a\x45\xdf\xa3"), "WebM");
+    assert!(parts.iter().any(|p| p["image"]["format"] == "webm"));
+    assert!(!json!(seen).to_string().contains("secret"));
+
+    for wrong in [json!({ "image": { "prompt": "x" } }), json!({ "video": { "prompt": "x", "output": "/etc" } }), json!({})] {
+        let (parts, _) = browser.ask(wrong, false).await;
+        assert!(!error(&parts).is_empty());
+    }
+}
+
+#[test]
+fn video_requests_are_checked_and_rebuilt() {
+    let model = image_models::recommend_video();
+    let options = Options { defaults: model.defaults, video: model.video.clone(), ..options() };
+    let build = |value: Value| {
+        build_video_request(&serde_json::from_value::<VideoRequest>(value).unwrap(), 7, &options)
+    };
+    let format = model.video.unwrap();
+    let body = build(json!({ "prompt": " a fox " })).unwrap();
+    assert_eq!((&body["prompt"], &body["seed"]), (&json!("a fox"), &json!(7)));
+    assert_eq!(body["video_frames"].as_u64().unwrap() % u64::from(format.frame_step), 1);
+    assert_eq!(body["output_format"], "webm");
+    let upright = build(json!({ "prompt": "x", "width": format.height, "height": format.width, "seconds": 1 })).unwrap();
+    assert_eq!(upright["width"], format.height);
+
+    let png = BASE64_STANDARD.encode(b"\x89PNG\r\n\x1a\n");
+    let body = build(json!({ "prompt": "x", "start_image": png, "end_image": png })).unwrap();
+    assert_eq!((&body["init_image"], &body["end_image"]), (&json!(png), &json!(png)));
+    let large = BASE64_STANDARD.encode([b"\x89PNG\r\n\x1a\n".as_slice(), &[0; 1_000_000]].concat());
+    for wrong in [
+        json!({ "prompt": " " }), json!({ "prompt": "x".repeat(2001) }), json!({ "prompt": "x", "seconds": 0 }),
+        json!({ "prompt": "x", "seconds": 60 }), json!({ "prompt": "x", "width": 833 }),
+        json!({ "prompt": "x", "width": 1536, "height": 1536 }), json!({ "prompt": "x", "width": 32 }),
+        json!({ "prompt": "x", "end_image": png }), json!({ "prompt": "x", "start_image": "eA==" }),
+        json!({ "prompt": "x", "start_image": large }),
+    ] {
+        assert!(build(wrong.clone()).is_err(), "{}", wrong.to_string().chars().take(80).collect::<String>());
+    }
+    // Image nodes have no video format
+    assert!(build_video_request(&VideoRequest { prompt: "x".into(), ..Default::default() }, 1, &Options::default()).is_err());
+}
+
 #[test]
 fn image_model_sources() {
+    for model in image_models::videos() {
+        let spec = Spec::parse(&model.source).unwrap();
+        assert_eq!((&spec.video, &spec.sigmas), (&model.video, &model.sigmas));
+        let format = model.video.as_ref().unwrap();
+        assert_eq!(format.frames(format.max_seconds) % format.frame_step, 1);
+        let files = &model.files;
+        assert!(files.text_encoder.is_some() != files.t5xxl.is_some());
+        for file in [&files.diffusion, &files.text_encoder, &files.t5xxl, &files.connectors, &files.vae].into_iter().flatten() {
+            assert!(image_models::remote_file(file).unwrap().is_some());
+        }
+        let options = Options { defaults: model.defaults.clone(), video: model.video.clone(), ..Options::default() };
+        let request = VideoRequest { prompt: "x".into(), ..Default::default() };
+        let body = build_video_request(&request, 1, &options).unwrap();
+        assert_eq!(body["sample_params"]["scheduler"].as_str(), model.defaults.scheduler.as_deref());
+        assert_eq!(body["vae_tiling_params"]["enabled"] == true, format.vae_tiles);
+    }
     for model in image_models::all() {
         assert!(!model.categories.is_empty());
         assert!(model.categories.iter().all(|c| image_models::CATEGORIES.contains(&c.as_str())), "{}", model.id);
@@ -404,4 +472,18 @@ async fn live_image_and_chat_on_one_card() {
         lap("woken up");
     }
     manager.stop_all().await;
+}
+
+#[tokio::test]
+async fn paused_node_says_so_and_still_tells_what_it_can_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(NodeManager::new(dir.path().into(), true, None));
+    let mut browser = Browser::connect(&manager, "images", "image", None).await;
+    manager.pause(Some(120)).await.unwrap();
+    let (parts, _) = browser.ask(json!({ "image": { "prompt": "fox" } }), true).await;
+    assert_eq!(error(&parts), "The owner of this node paused it. It is available again in about 2 h.");
+    let (parts, _) = browser.ask(json!({ "image_options": true }), false).await;
+    assert_eq!(parts[0]["options"]["defaults"]["steps"], 4);
+    manager.resume().await.unwrap();
+    image(&browser.ask(json!({ "image": { "prompt": "fox" } }), true).await.0);
 }

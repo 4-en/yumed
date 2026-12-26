@@ -7,11 +7,13 @@ use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 use yume_engine::autostart::Autostart;
+use yume_engine::engine::describe_minutes;
 use yume_engine::local_server::{
     self, ConnectPayload, LocalDaemonClient, DEFAULT_LOCAL_PORT,
 };
 use yume_engine::node_manager::{NodeManager, RETRY_DELAY};
 use yume_engine::storage::StorageOptions;
+use yume_engine::update::{self, Updater};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -32,6 +34,15 @@ struct Args {
     /// Stop the running daemon, or specify a node_id to stop just that node
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     stop: Option<String>,
+
+    /// Free the memory for something else, such as a game: unload all models and load none for this long, e.g. 3h or
+    /// 90m, or until --resume. Storage nodes stay available
+    #[arg(long, value_name = "TIME", num_args = 0..=1, value_parser = parse_minutes)]
+    pause: Option<Option<u64>>,
+
+    /// End a pause early
+    #[arg(long, conflicts_with = "pause")]
+    resume: bool,
 
     /// Disconnect and completely remove a compute node by node_id (or 'all' to disconnect all)
     #[arg(short, long, alias = "remove")]
@@ -75,7 +86,7 @@ struct Args {
     )]
     allowed_origins: Vec<String>,
 
-    /// Node type ('llm', 'storage', 'image', 'audio', etc.)
+    /// Node type ('llm', 'image', 'video' or 'storage')
     #[arg(long = "type", env = "YUME_NODE_TYPE")]
     node_type: Option<String>,
 
@@ -95,6 +106,22 @@ struct Args {
     #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
     autostart: Option<bool>,
 
+    /// Install the newest version
+    #[arg(long)]
+    update: bool,
+
+    /// Install new versions by itself, while no model is used
+    #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+    auto_update: Option<bool>,
+
+    /// Used by the install script after it has put the program into its place
+    #[arg(long, hide = true)]
+    installed: bool,
+
+    /// Set after an update, while the old version is still ending
+    #[arg(long, hide = true)]
+    after_update: bool,
+
     /// Set when the system starts yumed
     #[arg(long, hide = true)]
     service: bool,
@@ -105,6 +132,19 @@ fn parse_on_off(value: &str) -> Result<bool, String> {
         "on" => Ok(true),
         "off" => Ok(false),
         _ => Err("expected on or off".to_string()),
+    }
+}
+
+/// A number of hours, or of minutes with an "m".
+fn parse_minutes(value: &str) -> Result<u64, String> {
+    let value = value.trim().to_lowercase();
+    let (number, unit) = match value.strip_suffix('m') {
+        Some(number) => (number, 1.0),
+        None => (value.strip_suffix('h').unwrap_or(&value), 60.0),
+    };
+    match number.trim().parse::<f64>() {
+        Ok(number) if number > 0.0 && number * unit <= 7.0 * 24.0 * 60.0 => Ok((number * unit).ceil() as u64),
+        _ => Err("expected a time like 3h or 90m, at most 7 days (168h)".to_string()),
     }
 }
 
@@ -168,6 +208,37 @@ fn ask_autostart(work_dir: &std::path::Path) -> bool {
         println!("OK. You can change this later with: yumed --autostart on");
     }
     yes
+}
+
+/// Turns on updates, unless the user decided otherwise, and replaces a yumed that is still running.
+async fn after_install(
+    args: &Args, work_dir: &std::path::Path, autostart: &Autostart, client: &LocalDaemonClient, was_running: bool,
+) -> anyhow::Result<()> {
+    if was_running {
+        client.stop_daemon().await?;
+        for _ in 0..60 {
+            if !client.is_running().await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    // Only now, since an older version would remove what it does not know
+    let path = work_dir.join("config.json");
+    let mut config = NodeManager::load_config_file(&path);
+    let auto_update = args.auto_update.or(config.auto_update).unwrap_or(true);
+    config.auto_update = Some(auto_update);
+    NodeManager::save_config_file(&path, &config)?;
+    if auto_update {
+        println!("It installs new versions by itself. To turn that off: yumed --auto-update off");
+    }
+    if was_running && autostart.is_enabled() {
+        start_in_background(autostart, client).await?;
+        println!("✓ yumed was started again in the background.");
+    } else if was_running {
+        println!("yumed was stopped for this. Start it again with: yumed");
+    }
+    Ok(())
 }
 
 /// Starts yumed in the background and waits until it answers.
@@ -241,6 +312,54 @@ async fn main() -> anyhow::Result<()> {
     let http_client = LocalDaemonClient::new(args.port);
 
     let mut running = http_client.is_running().await;
+    if args.after_update {
+        for _ in 0..80 {
+            if !running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            running = http_client.is_running().await;
+        }
+    }
+
+    if args.installed {
+        return after_install(&args, &work_dir, &autostart, &http_client, running).await;
+    }
+
+    if let Some(on) = args.auto_update {
+        let path = work_dir.join("config.json");
+        let mut config = NodeManager::load_config_file(&path);
+        config.auto_update = Some(on);
+        NodeManager::save_config_file(&path, &config)?;
+        println!("✓ yumed {} new versions by itself.", if on { "now installs" } else { "no longer installs" });
+        return Ok(());
+    }
+
+    if args.update {
+        let updated = if running {
+            http_client.update().await
+        } else {
+            let updater = Updater::new(autostart.exe.clone());
+            async {
+                let latest = updater.check().await?;
+                if let Some(version) = &latest {
+                    println!("Installing yumed {version}...");
+                    updater.install(version).await?;
+                }
+                Ok(latest)
+            }
+            .await
+        };
+        match updated {
+            Ok(Some(version)) => println!("✓ yumed was updated to {version}."),
+            Ok(None) => println!("✓ yumed {} is the newest version.", update::CURRENT),
+            Err(e) => {
+                eprintln!("Error: {e:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
 
     if let Some(on) = args.autostart {
         let path = work_dir.join("config.json");
@@ -257,6 +376,25 @@ async fn main() -> anyhow::Result<()> {
         } else {
             autostart.disable()?;
             println!("✓ yumed no longer starts automatically.");
+        }
+        return Ok(());
+    }
+
+    if args.pause.is_some() || args.resume {
+        if !running {
+            println!("yumed is not running, so it needs no memory.");
+            return Ok(());
+        }
+        let result = match args.pause {
+            Some(minutes) => http_client.pause(minutes).await,
+            None => http_client.resume().await,
+        };
+        match result {
+            Ok(msg) => println!("✓ {msg}"),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
         }
         return Ok(());
     }
@@ -347,6 +485,12 @@ async fn main() -> anyhow::Result<()> {
         if args.list {
             match http_client.list_nodes().await {
                 Ok(resp) => {
+                    if let Some(pause) = resp.pause {
+                        println!(
+                            "Models are paused{}. Resume them with: yumed --resume",
+                            pause.minutes_left().map(|minutes| format!(" for another {}", describe_minutes(minutes))).unwrap_or_default()
+                        );
+                    }
                     if resp.details.is_empty() {
                         println!("yumed is running on port {}. No nodes configured.", args.port);
                     } else {
@@ -466,6 +610,9 @@ async fn main() -> anyhow::Result<()> {
     let is_mock = args.mock;
     let mut node_manager = NodeManager::new(work_dir.clone(), is_mock, args.local_url);
     node_manager.set_default_relay_url(Some(args.relay.clone()));
+    let _ = std::fs::remove_file(update::old_exe(&autostart.exe)); // left on Windows
+    let command = autostart.command();
+    node_manager.updater = Some(Updater::new(autostart.exe.clone()));
     node_manager.autostart = Some(autostart);
     let node_manager = Arc::new(node_manager);
 
@@ -477,6 +624,14 @@ async fn main() -> anyhow::Result<()> {
         }
         mgr_for_resume.supervise(RETRY_DELAY).await;
     });
+
+    let mgr_for_activity = Arc::clone(&node_manager);
+    tokio::spawn(async move { mgr_for_activity.watch_activity().await });
+
+    let mgr_for_update = Arc::clone(&node_manager);
+    // Not all computers at the same time
+    let delay = std::time::Duration::from_secs(rand::Rng::gen_range(&mut rand::thread_rng(), 5 * 60..60 * 60));
+    tokio::spawn(async move { mgr_for_update.keep_updated(delay).await });
 
     // If --start <node_id> was passed, explicitly start that node
     if let Some(ref node_id) = args.start {
@@ -518,15 +673,23 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    tokio::select! {
-        _ = shutdown_signal() => {}
-        _ = node_manager.shutdown.notified() => {}
-    }
+    let is_updated = tokio::select! {
+        _ = shutdown_signal() => false,
+        _ = node_manager.shutdown.notified() => false,
+        _ = node_manager.restart.notified() => {
+            // The answer to whoever asked for the update
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            true
+        }
+    };
     info!("Stopping yumed...");
 
     // Does not wait for a node that is still downloading
     let _ = tokio::time::timeout(std::time::Duration::from_secs(6), node_manager.stop_all()).await;
     info!("yumed daemon shutdown complete.");
+    if is_updated {
+        anyhow::bail!("The new version could not be started: {}", update::restart(&command));
+    }
     Ok(())
 }
 
@@ -603,4 +766,21 @@ fn decode_b64(input: &str) -> anyhow::Result<Vec<u8>> {
     BASE64_URL_SAFE
         .decode(input)
         .map_err(|e| anyhow::anyhow!("Base64 decode error: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_times() {
+        for (text, minutes) in [("3h", 180), ("90m", 90), ("2", 120), ("1.5h", 90), (" 1 H", 60), ("0.1m", 1), ("168h", 10080)] {
+            assert_eq!(parse_minutes(text), Ok(minutes), "{text}");
+        }
+        for wrong in ["", "h", "0", "-1h", "169h", "soon", "nan", "inf"] {
+            assert!(parse_minutes(wrong).is_err(), "{wrong}");
+        }
+        let pause = |args: &[&str]| Args::parse_from([&["yumed"], args].concat()).pause;
+        assert_eq!((pause(&[]), pause(&["--pause"]), pause(&["--pause", "2h"])), (None, Some(None), Some(Some(120))));
+    }
 }
