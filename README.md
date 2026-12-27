@@ -71,7 +71,9 @@ The first start downloads [llama.cpp](https://github.com/ggml-org/llama.cpp) and
 | `yumed --autostart on` | Start in the background with this computer, or `off` to stop doing that |
 | `yumed --help` | Show all options |
 
-NVIDIA cards and Apple Silicon are used automatically. For NVIDIA you only need the driver: the CUDA libraries (about 400 MB) are downloaded if they are missing. AMD cards are not detected yet, so models run on the CPU there.
+Graphics cards are used automatically. For NVIDIA you only need the driver: the CUDA libraries (about 400 MB) are downloaded if they are missing. If CUDA does not work, and for other cards such as AMD and Intel, `yumed` uses Vulkan, which also needs a working driver. Without one, models run on the CPU. The node page shows what is used.
+
+Suggested models that can see photos need a second file for that, which is downloaded with them. For your own files, add it as `path:/model.gguf;vision=path:/mmproj.gguf`.
 
 ### Memory
 
@@ -96,7 +98,7 @@ The models are back two minutes later. `yumed --resume` brings them back at once
 
 ## Storage
 
-A storage node keeps encrypted files for you on this computer. Set it up on the Storage page of the web app, or run the command shown there. A computer can have one storage node, next to any number of models.
+A storage node keeps encrypted files for you on this computer. Set it up on the Nodes or Storage page of the web app, or run the command shown there. A computer can have one storage node, next to any number of models.
 
 | Option | |
 | --- | --- |

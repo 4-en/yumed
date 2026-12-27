@@ -1,5 +1,5 @@
 use crate::activity::{self, AutoPause};
-use crate::downloader::{progress, Progress};
+use crate::downloader::{progress, step, Progress};
 use crate::engine::Pause;
 use crate::hardware::System;
 use crate::image_models::{self, ImageModel};
@@ -106,6 +106,15 @@ pub struct NodesResponse {
     /// What a node that is starting waits for
     #[serde(default)]
     pub download: Option<Progress>,
+    /// What it does otherwise, for example "Loading the model"
+    #[serde(default)]
+    pub step: Option<String>,
+    /// The graphics card that chat models use
+    #[serde(default)]
+    pub chat_device: Option<String>,
+    /// Whether they run on the processor, because no usable card was found
+    #[serde(default)]
+    pub chat_uses_cpu: bool,
     /// Whether a node is being started or stopped
     #[serde(default)]
     pub busy: bool,
@@ -270,11 +279,15 @@ async fn handle_list_nodes(State(mgr): State<Arc<NodeManager>>) -> Json<NodesRes
         })
         .collect();
 
+    let device = mgr.chat_device.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Json(NodesResponse {
         status: "ok".to_string(),
         nodes: running_nodes,
         details,
         download: progress(),
+        step: step().map(String::from),
+        chat_uses_cpu: device == Some(None),
+        chat_device: device.flatten(),
         busy: mgr.is_busy(),
         pause: mgr.paused(),
         can_pause: true,

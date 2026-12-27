@@ -24,6 +24,44 @@ pub fn progress() -> Option<Progress> {
     PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+static STEP: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// What a node that is starting is doing, if it is not downloading
+pub fn step() -> Option<&'static str> {
+    *STEP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_step(step: Option<&'static str>) {
+    *STEP.lock().unwrap_or_else(|e| e.into_inner()) = step;
+}
+
+/// Clears the step however the start of a node ends.
+pub struct ClearStep;
+impl Drop for ClearStep {
+    fn drop(&mut self) {
+        set_step(None);
+    }
+}
+
+impl Progress {
+    /// For the terminal
+    pub fn describe(&self) -> String {
+        let what = match self.file.as_str() {
+            f if f.starts_with("llama_release") => "llama.cpp",
+            f if f.starts_with("sd_release") => "stable-diffusion.cpp",
+            f if f.starts_with("cuda-runtime") => "the NVIDIA libraries",
+            _ => "the model",
+        };
+        let gb = |bytes: u64| bytes as f64 / 1e9;
+        match self.total.filter(|total| *total > 0) {
+            Some(total) => format!(
+                "Downloading {what}: {:.1} of {:.1} GB ({}%)", gb(self.done), gb(total), self.done.saturating_mul(100) / total
+            ),
+            None => format!("Downloading {what}: {:.1} GB", gb(self.done)),
+        }
+    }
+}
+
 fn set_progress(progress: Option<Progress>) {
     *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = progress;
 }

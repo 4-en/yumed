@@ -1,3 +1,6 @@
+use base64::prelude::*;
+use yume_engine::llama_manager::check_pictures;
+use yume_engine::models::split_vision;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use yume_engine::hardware::HardwareBackend;
@@ -10,6 +13,33 @@ use yume_engine::tools::{definitions, ImageCall, ToolUse, MAX_USES};
 fn test_hardware_detection() {
     let hw = HardwareBackend::detect();
     println!("Detected hardware: {:?}", hw);
+}
+
+#[test]
+fn test_finds_the_card_that_llama_cpp_uses() {
+    let parse = yume_engine::llama_installer::LlamaInstaller::parse_device;
+    let list = |devices: &str| format!("ggml_cuda_init: error: something\nAvailable devices:\n{devices}");
+    assert_eq!(parse(&list("  CUDA0: NVIDIA GeForce RTX 3090 (24142 MiB, 23674 MiB free)\n")).as_deref(), Some("NVIDIA GeForce RTX 3090 (CUDA)"));
+    let amd = "  Vulkan0: AMD Radeon RX 7800 XT (RADV NAVI32) (16368 MiB, 15000 MiB free)\n";
+    assert_eq!(parse(&list(amd)).as_deref(), Some("AMD Radeon RX 7800 XT (RADV NAVI32) (Vulkan)"));
+    assert_eq!(parse(&list("  (none)\n")), None);
+    assert_eq!(parse(&list("  BLAS: OpenBLAS (0 MiB, 0 MiB free)\n")), None);
+}
+
+#[tokio::test]
+async fn test_a_written_call_becomes_an_image() {
+    let call = r#"{ "action": "generate_image", "action_input": "{ "prompt": "A red fox", "shape": "portrait" }" }"#;
+    let (first, second) = call.split_at(20);
+    let model = vec![
+        deltas(&[json!({ "content": "Sure!\n\n" }), json!({ "content": first }), json!({ "content": second })]),
+        deltas(&[json!({ "content": "Here it is." })]),
+    ];
+    let (parts, asked, _) = ask_with_tools(model, vec![], &["generate_image"]).await;
+    let images: Vec<_> = parts.iter().filter_map(|p| match p { ReplyPart::Tool(t) => t.image.clone(), _ => None }).collect();
+    assert_eq!(images, [ImageCall { prompt: "A red fox".into(), shape: "portrait".into() }]);
+    let text: String = parts.iter().filter_map(|p| match p { ReplyPart::Text(t) => Some(t.as_str()), _ => None }).collect();
+    assert_eq!(text, "Sure!\nHere it is.");
+    assert_eq!(asked[1]["messages"].as_array().unwrap().last().unwrap()["role"], "tool");
 }
 
 #[tokio::test]
@@ -456,7 +486,7 @@ async fn test_node_manager_fails_and_closes_node_when_sidecar_fails() {
     // Binary that responds to --version but exits with code 1 when launched as server
     std::fs::write(
         &failing_bin,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"version: 99999 (b9999)\"\n  exit 0\nfi\necho 'error: unknown model architecture'\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"version: 99999 (b9999)\"\n  exit 0\nfi\nif [ \"$1\" = \"--list-devices\" ]; then\n  printf 'Available devices:\\n  CUDA0: Card (1 MiB)\\n'\n  exit 0\nfi\necho 'error: unknown model architecture'\nexit 1\n",
     ).unwrap();
     #[cfg(unix)]
     {
@@ -653,7 +683,7 @@ async fn test_failed_launch_is_reported_and_never_replaced_by_mock_replies() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin/llama-server");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    std::fs::write(&bin, "#!/bin/sh\necho 'version: 99999 (b9999)'\n").unwrap();
+    std::fs::write(&bin, "#!/bin/sh\necho 'version: 99999 (b9999)'\necho 'Available devices:'\necho '  CUDA0: Card (1 MiB)'\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut manager = NodeManager::new(dir.path().to_path_buf(), false, None);
@@ -734,7 +764,7 @@ async fn test_status_is_available_during_a_long_download() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin/llama-server");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    std::fs::write(&bin, "#!/bin/sh\necho 'version: 99999 (b9999)'\n").unwrap();
+    std::fs::write(&bin, "#!/bin/sh\necho 'version: 99999 (b9999)'\necho 'Available devices:'\necho '  CUDA0: Card (1 MiB)'\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // Accepts the download request but never answers it
@@ -763,7 +793,7 @@ async fn test_launch_does_not_mistake_another_server_for_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin/llama-server");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    let script = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'version: 99999 (b9999)' && exit 0\necho \"$@\" > \"$0.args\"\nexit 1\n";
+    let script = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'version: 99999 (b9999)' && exit 0\n[ \"$1\" = --list-devices ] && printf 'Available devices:\\n  CUDA0: Card (1 MiB, 1 MiB free)\\n' && exit 0\necho \"$@\" > \"$0.args\"\nexit 1\n";
     std::fs::write(&bin, script).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(dir.path().join("m.gguf"), "x").unwrap();
@@ -823,7 +853,7 @@ async fn test_failed_node_is_tried_again_unless_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin/llama-server");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    let script = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'version: 99999 (b9999)' && exit 0\necho x >> \"$0.starts\"\nexit 1\n";
+    let script = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'version: 99999 (b9999)' && exit 0\n[ \"$1\" = --list-devices ] && printf 'Available devices:\\n  CUDA0: Card (1 MiB, 1 MiB free)\\n' && exit 0\necho x >> \"$0.starts\"\nexit 1\n";
     std::fs::write(&bin, script).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let model = dir.path().join("m.gguf");
@@ -1303,6 +1333,54 @@ async fn test_writing_time_starts_with_the_first_token() {
     assert!((190..590).contains(&usage.generation_ms), "{usage:?}");
 }
 
+/// Gemma 4 writes some calls as text if a request is vague. The user must not see them. Set LIVE_LLM_URL as below.
+#[tokio::test]
+#[ignore]
+async fn live_models_do_not_show_calls() {
+    let Ok(url) = std::env::var("LIVE_LLM_URL") else { return };
+    let manager = LlamaManager::new(std::env::temp_dir(), Some(url), false, None, None);
+    let ask = |text: &'static str| {
+        let manager = &manager;
+        async move {
+            let (shown, images) = (std::sync::Mutex::new(String::new()), std::sync::atomic::AtomicUsize::new(0));
+            let tools = definitions(&["generate_image".into()], &Value::Null);
+            manager
+                .stream_inference(vec![json!({ "role": "user", "content": text })], tools, |part| {
+                    match part {
+                        ReplyPart::Text(t) => shown.lock().unwrap().push_str(&t),
+                        ReplyPart::Tool(t) => { images.fetch_add(t.image.is_some().into(), std::sync::atomic::Ordering::SeqCst); }
+                    }
+                    async { Ok(()) }
+                })
+                .await
+                .unwrap();
+            (images.into_inner(), shown.into_inner().unwrap())
+        }
+    };
+    let texts = ["Surprise me with a cool picture", "Erstelle ein Bild, egal was"];
+    let replies = futures_util::future::join_all((0..32).map(|i| ask(texts[i % texts.len()]))).await;
+    println!("{} of {} created a picture", replies.iter().filter(|(images, _)| *images == 1).count(), replies.len());
+    for (_, text) in replies {
+        assert!(!text.contains("generate_image"), "{text}");
+    }
+}
+
+#[test]
+fn only_real_pictures_reach_models_that_can_see() {
+    let message = |pictures: Value| vec![json!({ "role": "user", "content": "x", "images": pictures })];
+    let jpeg = BASE64_STANDARD.encode(b"\xff\xd8\xffrest");
+    let check = |pictures: Value, can_see| check_pictures(&message(pictures), can_see).map_err(|e| e.to_string());
+    assert!(check(json!([jpeg]), true).is_ok());
+    assert!(check(json!([]), false).is_ok());
+    assert!(check(json!([jpeg]), false).unwrap_err().contains("cannot see"));
+    assert!(check(json!(vec![&jpeg; 9]), true).unwrap_err().contains("At most 8"));
+    for wrong in [json!("x"), json!(5), json!("https://example.com/a.jpg"), json!(BASE64_STANDARD.encode("text"))] {
+        assert!(check(json!([wrong]), true).unwrap_err().contains("PNG, JPEG or WebP"));
+    }
+    assert_eq!(split_vision("path:/a.gguf;vision=path:/b.gguf"), ("path:/a.gguf", Some("path:/b.gguf")));
+    assert_eq!(split_vision("hf:a/b/c.gguf"), ("hf:a/b/c.gguf", None));
+}
+
 /// Whether real chat models use the image tool well: `LIVE_LLM_URL=http://127.0.0.1:1234 LIVE_STYLE=booru
 /// LIVE_CHECK=1 cargo test live_models_ask_for_images -- --ignored --nocapture`. Searches get no results.
 #[tokio::test]
@@ -1325,7 +1403,8 @@ async fn live_models_ask_for_images() {
         single("I need a wide wallpaper of a calm lake at night."), single("Can you make a logo for my bakery called Sunrise?"),
         single("Show me what a futuristic solar car might look like"), after("Make it night and let it snow."),
         after("Mach den Fuchs größer."), after("Now a blue bird instead"), later("Can you draw a second fox next to it?"),
-        later("Create a picture of a sailing ship."),
+        later("Create a picture of a sailing ship."), single("Surprise me with a cool picture"),
+        single("Make me a random picture, anything you like"), single("Erstelle ein Bild, egal was"),
     ];
     let unwanted = [
         single("Hello there!"), single("What is the capital of France?"), single("Describe a sunset in two sentences."),
@@ -1369,7 +1448,7 @@ async fn live_models_ask_for_images() {
     }
     let called = join_all(wanted.map(ask)).await.into_iter().filter(|c| *c).count();
     let by_mistake = join_all(unwanted.map(ask)).await.into_iter().filter(|c| *c).count();
-    println!("RESULT called {called} of 10 when wanted, {by_mistake} of 10 when not");
+    println!("RESULT called {called} of 13 when wanted, {by_mistake} of 10 when not");
 }
 
 #[tokio::test]

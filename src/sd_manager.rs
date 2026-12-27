@@ -4,6 +4,7 @@
 //! value and builds a new request from them.
 
 use crate::e2ee::write_private_file;
+use crate::jobs::Jobs;
 use crate::image_models::{self, Defaults, LocalFiles, Lora, Spec, VideoFormat};
 use crate::sidecar::Sidecar;
 use anyhow::{anyhow, bail, Context, Result};
@@ -20,9 +21,17 @@ use tracing::{info, warn};
 
 const MAX_PROMPT_CHARS: usize = 2000;
 const MIN_SIDE: u32 = 256;
-const MAX_SIDE: u32 = 1536;
+/// Browsers only offer more than 2048 if the user asks for it.
+const MAX_SIDE: u32 = 4096;
+const MAX_VIDEO_SIDE: u32 = 1536;
 const SIDE_STEP: u32 = 64;
-const MAX_PIXELS: u32 = 1536 * 1024;
+const MAX_PIXELS: u32 = 4096 * 4096;
+/// For people who use someone else's node. Larger images take several times as long.
+pub const MAX_GUEST_PIXELS: u32 = 1536 * 1024;
+/// The last step of larger images is done in parts. Otherwise 2048 x 2048 needs 23 GB instead of about 10, and
+/// smaller parts have visible edges in a clear sky.
+const MAX_UNTILED_PIXELS: u32 = 1536 * 1024;
+const TILE_SIDE: u32 = 1536;
 pub const MAX_STEPS: u32 = 50;
 /// For people who use someone else's node, unless the model needs more
 const MAX_GUEST_STEPS: u32 = 30;
@@ -34,7 +43,13 @@ const MAX_INIT_IMAGE_BYTES: usize = 2_000_000;
 const MAX_FRAME_BYTES: usize = 1_000_000;
 /// Together with a start image, a request still has to fit into an envelope
 const MAX_MASK_BYTES: usize = 200_000;
+/// Browsers send less, so that all of them fit into an envelope
+const MAX_REFERENCE_BYTES: usize = 500_000;
+/// For people who use someone else's node, because each one takes additional time
+const MAX_GUEST_REFERENCES: u32 = 2;
 const MAX_IMAGE_BYTES: usize = 20_000_000;
+/// One of the names that sd-server lists as upscalers
+const LATENT_UPSCALER: &str = "Latent (bicubic antialiased)";
 const QUALITY: u32 = 90;
 const MIN_VIDEO_SIDE: u32 = 256;
 const VIDEO_SIDE_STEP: u32 = 32;
@@ -64,6 +79,25 @@ pub struct ImageRequest {
     pub mask_image: Option<String>,
     /// How much to change it, from 0 to 1
     pub strength: Option<f64>,
+    /// The width and height of a smaller start image, which is then enlarged in the latent space of the model
+    pub latent_from: Option<[u32; 2]>,
+    /// Without a start image: creates the image in a smaller size first
+    pub hires: Option<Hires>,
+    /// Images that show what the new one should contain, as base64. Prompts call them "image 1" and so on.
+    pub reference_images: Vec<String>,
+}
+
+/// The "high-res fix": models arrange a picture best in the size they learned from, so it is enlarged afterwards.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Hires {
+    /// The width and height of the first pass
+    pub from: [u32; 2],
+    pub upscaler: String,
+    /// How much the second pass changes, from 0 to 1
+    pub strength: f64,
+    /// Of the second pass. If missing, as many as fit the strength
+    pub steps: Option<u32>,
 }
 
 /// The same for a video. Everything else is decided by the model.
@@ -95,8 +129,16 @@ pub struct Options {
     pub loras: Vec<Lora>,
     pub defaults: Defaults,
     pub max_steps: u32,
+    pub max_side: u32,
+    pub max_pixels: u32,
     /// The model only works with its own number of steps
     pub fixed_steps: bool,
+    /// Whether start images can be enlarged in the latent space
+    pub latent_scaling: bool,
+    /// For the high-res fix. Empty if it is not possible
+    pub upscalers: Vec<String>,
+    /// 0 if the model cannot use reference images
+    pub max_references: u32,
     /// Only for nodes that create videos
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoFormat>,
@@ -110,6 +152,12 @@ pub struct Progress {
     pub total: u32,
     /// Images or videos that this node creates first
     pub ahead: usize,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self { stage: "waiting", step: 0, total: 0, ahead: 0 }
+    }
 }
 
 /// An image, or a video
@@ -133,6 +181,7 @@ pub struct SdManager {
     mock: bool,
     api_key: String,
     options: Mutex<Option<Options>>,
+    pub jobs: Jobs,
     /// Only one image at a time, so that the others know how many are ahead
     turn: Mutex<()>,
     waiting: AtomicUsize,
@@ -178,6 +227,7 @@ impl SdManager {
             mock,
             api_key: hex::encode(key),
             options: Mutex::new(None),
+            jobs: Jobs::default(),
             turn: Mutex::new(()),
             waiting: AtomicUsize::new(0),
             client: Client::builder()
@@ -213,6 +263,7 @@ impl SdManager {
             ("--model", &self.files.checkpoint),
             ("--diffusion-model", &self.files.diffusion),
             ("--llm", &self.files.text_encoder),
+            ("--llm_vision", &self.files.vision),
             ("--t5xxl", &self.files.t5xxl),
             ("--embeddings-connectors", &self.files.connectors),
             ("--vae", &self.files.vae),
@@ -266,7 +317,10 @@ impl SdManager {
                 list.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(Into::into)).collect()
             };
             let known = if self.mock {
-                json!({ "samplers": ["euler", "euler_a"], "schedulers": ["discrete", "karras"] })
+                json!({
+                    "samplers": ["euler", "euler_a"], "schedulers": ["discrete", "karras"],
+                    "upscalers": [{ "name": LATENT_UPSCALER }]
+                })
             } else {
                 let port = self.port().await?;
                 self.request(reqwest::Method::GET, port, "capabilities").send().await?.error_for_status()?.json().await?
@@ -276,18 +330,33 @@ impl SdManager {
                 Some(dir) => tokio::task::spawn_blocking(move || image_models::loras(&dir, kind.as_deref())).await?,
                 None => Vec::new(),
             };
+            // The second pass would not use the special steps of a model that has them
+            let upscalers: Vec<String> = known["upscalers"].as_array().into_iter().flatten()
+                .filter_map(|u| u["name"].as_str())
+                .filter(|name| *name != "None" && self.spec.sigmas.is_none())
+                .map(Into::into)
+                .collect();
             *cached = Some(Options {
                 samplers: names(&known["samplers"]),
                 schedulers: names(&known["schedulers"]),
                 loras,
                 defaults: self.spec.defaults.clone(),
                 max_steps: MAX_STEPS,
+                max_side: MAX_SIDE,
+                max_pixels: MAX_PIXELS,
                 fixed_steps: self.spec.sigmas.is_some(),
+                latent_scaling: upscalers.iter().any(|name| name == LATENT_UPSCALER),
+                upscalers,
+                max_references: self.spec.max_references(),
                 video: self.spec.video.clone(),
             });
         }
         let mut options = cached.clone().unwrap_or_default();
         options.max_steps = self.max_steps(is_guest);
+        if is_guest {
+            options.max_pixels = MAX_GUEST_PIXELS;
+            options.max_references = options.max_references.min(MAX_GUEST_REFERENCES);
+        }
         if let Some(video) = options.video.as_mut().filter(|_| is_guest) {
             video.max_seconds = video.seconds;
         }
@@ -400,7 +469,7 @@ fn in_range(name: &str, value: f64, min: f64, max: f64) -> Result<f64> {
     if (min..=max).contains(&value) { Ok(value) } else { bail!("{name} has to be between {min} and {max}") }
 }
 
-fn is_image(data: &[u8]) -> bool {
+pub fn is_image(data: &[u8]) -> bool {
     data.starts_with(b"\x89PNG\r\n\x1a\n")
         || data.starts_with(b"\xff\xd8\xff")
         || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"))
@@ -412,15 +481,36 @@ fn png_size(data: &[u8]) -> Option<(u32, u32)> {
     (data.starts_with(b"\x89PNG\r\n\x1a\n") && data.get(12..16) == Some(b"IHDR")).then_some((side(16)?, side(20)?))
 }
 
-pub fn check_size(width: u32, height: u32) -> Result<()> {
-    for side in [width, height] {
-        if !(MIN_SIDE..=MAX_SIDE).contains(&side) || side % SIDE_STEP != 0 {
-            bail!("Width and height have to be multiples of {SIDE_STEP} from {MIN_SIDE} to {MAX_SIDE}");
-        }
+/// Models only work with certain sizes, so the nearest one is used.
+pub fn fit_size(width: u32, height: u32, max_pixels: u32) -> Result<(u32, u32)> {
+    if ![width, height].iter().all(|side| (MIN_SIDE..=MAX_SIDE).contains(side)) {
+        bail!("Width and height have to be from {MIN_SIDE} to {MAX_SIDE}");
     }
-    if width * height > MAX_PIXELS {
-        bail!("The image is too large. At most 1.5 megapixels are possible");
+    let round = |side: u32| (side + SIDE_STEP / 2) / SIDE_STEP * SIDE_STEP;
+    let (width, height) = (round(width), round(height));
+    if width * height > max_pixels {
+        bail!("The image is too large. At most {:.1} megapixels are possible here", f64::from(max_pixels) / 1e6);
     }
+    Ok((width, height))
+}
+
+/// Lets sd-server work in a smaller size first and enlarge the result.
+fn enlarge(
+    body: &mut Value, from: [u32; 2], upscaler: &str, strength: f64, second_steps: Option<u32>, steps: u32, options: &Options,
+) -> Result<()> {
+    let (from_width, from_height) = fit_size(from[0], from[1], options.max_pixels)?;
+    let (width, height) = (body["width"].take(), body["height"].take());
+    if u64::from(from_width) > width.as_u64().unwrap_or(0) || u64::from(from_height) > height.as_u64().unwrap_or(0) {
+        bail!("Images can only be enlarged, not made smaller");
+    }
+    body["width"] = json!(from_width);
+    body["height"] = json!(from_height);
+    body["hires"] = json!({
+        "enabled": true, "upscaler": upscaler, "target_width": width, "target_height": height,
+        "denoising_strength": strength,
+        // Otherwise sd-server does all steps, no matter how little is changed
+        "steps": second_steps.unwrap_or((f64::from(steps) * strength).round().max(1.0) as u32),
+    });
     Ok(())
 }
 
@@ -437,7 +527,7 @@ pub fn build_request(request: &ImageRequest, seed: u32, options: &Options) -> Re
     }
 
     let (width, height) = (request.width.unwrap_or(defaults.size), request.height.unwrap_or(defaults.size));
-    check_size(width, height)?;
+    let (width, height) = fit_size(width, height, options.max_pixels)?;
 
     let steps = if options.fixed_steps { defaults.steps } else { request.steps.unwrap_or(defaults.steps) };
     in_range("The number of steps", steps.into(), 1.0, options.max_steps.into())?;
@@ -473,13 +563,39 @@ pub fn build_request(request: &ImageRequest, seed: u32, options: &Options) -> Re
         // Otherwise the prompt would be inside every file that is passed on
         "embed_image_metadata": false,
     });
+    if width * height > MAX_UNTILED_PIXELS {
+        body["vae_tiling_params"] = json!({
+            "enabled": true, "tile_size_w": TILE_SIDE, "tile_size_h": TILE_SIDE, "target_overlap": 0.25
+        });
+    }
     if let Some(image) = &request.init_image {
         let data = BASE64_STANDARD.decode(image).map_err(|_| anyhow!("The start image is damaged"))?;
         if data.len() > MAX_INIT_IMAGE_BYTES || !is_image(&data) {
             bail!("The start image has to be a PNG, JPEG or WebP file of at most 2 MB");
         }
         body["init_image"] = json!(image);
-        body["strength"] = json!(in_range("The strength", request.strength.unwrap_or(0.6), 0.0, 1.0)?);
+        let strength = in_range("The strength", request.strength.unwrap_or(0.6), 0.0, 1.0)?;
+        body["strength"] = json!(strength);
+        if let Some([from_width, from_height]) = request.latent_from {
+            if !options.latent_scaling || request.mask_image.is_some() {
+                bail!("Latent scaling is not possible here");
+            }
+            // The first pass leaves the image as it is, and the second one changes it at its new size
+            body["strength"] = json!(0.0);
+            enlarge(&mut body, [from_width, from_height], LATENT_UPSCALER, strength, None, steps, options)?;
+        }
+    } else if request.latent_from.is_some() {
+        bail!("Latent scaling needs a start image");
+    }
+    if let Some(hires) = &request.hires {
+        if request.init_image.is_some() || !options.upscalers.contains(&hires.upscaler) {
+            bail!("The high-res fix is not possible here");
+        }
+        let strength = in_range("The strength of the high-res fix", hires.strength, 0.0, 1.0)?;
+        if let Some(steps) = hires.steps {
+            in_range("The steps of the high-res fix", steps.into(), 1.0, options.max_steps.into())?;
+        }
+        enlarge(&mut body, hires.from, &hires.upscaler, strength, hires.steps, steps, options)?;
     }
     if let Some(mask) = &request.mask_image {
         if request.init_image.is_none() {
@@ -490,6 +606,18 @@ pub fn build_request(request: &ImageRequest, seed: u32, options: &Options) -> Re
             bail!("The mask has to be a PNG file of at most 200 KB with the size of the new image");
         }
         body["mask_image"] = json!(mask);
+    }
+    if !request.reference_images.is_empty() {
+        if request.reference_images.len() > options.max_references as usize {
+            bail!("This node can use {} reference images", options.max_references);
+        }
+        for image in &request.reference_images {
+            let data = BASE64_STANDARD.decode(image).map_err(|_| anyhow!("A reference image is damaged"))?;
+            if data.len() > MAX_REFERENCE_BYTES || !is_image(&data) {
+                bail!("Reference images have to be PNG, JPEG or WebP files of at most 500 KB");
+            }
+        }
+        body["ref_images"] = json!(request.reference_images);
     }
     Ok(body)
 }
@@ -506,7 +634,7 @@ pub fn build_video_request(request: &VideoRequest, seed: u32, options: &Options)
         bail!("The prompt is longer than {MAX_PROMPT_CHARS} characters");
     }
     let (width, height) = (request.width.unwrap_or(format.width), request.height.unwrap_or(format.height));
-    if ![width, height].iter().all(|s| (MIN_VIDEO_SIDE..=MAX_SIDE).contains(s) && s % VIDEO_SIDE_STEP == 0) {
+    if ![width, height].iter().all(|s| (MIN_VIDEO_SIDE..=MAX_VIDEO_SIDE).contains(s) && s % VIDEO_SIDE_STEP == 0) {
         bail!("Width and height have to be multiples of {VIDEO_SIDE_STEP} of at least {MIN_VIDEO_SIDE}");
     }
     // Memory and time grow with the number of pixels

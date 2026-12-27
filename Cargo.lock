@@ -2772,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "yumed"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

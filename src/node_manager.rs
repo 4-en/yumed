@@ -1,6 +1,6 @@
 use crate::activity::{self, AutoPause, Watcher};
 use crate::autostart::Autostart;
-use crate::downloader::Downloader;
+use crate::downloader::{set_step, ClearStep, Downloader};
 use crate::engine::{self, describe_minutes, Engine, Memory, Pause, Settings};
 use crate::image_models;
 use crate::e2ee::{parse_pairing_secret, unix_now, write_private_file, NodeIdentity};
@@ -118,6 +118,8 @@ pub struct NodeManager {
     /// which `active_nodes` must stay free so that status requests are answered.
     changing_nodes: Mutex<()>,
     pub downloader: Downloader,
+    /// The graphics card that chat models use, or `Some(None)` for the processor. Unknown before the first one starts.
+    pub chat_device: std::sync::Mutex<Option<Option<String>>>,
     /// Asks the main program to exit
     pub shutdown: tokio::sync::Notify,
     /// Asks the main program to start again, as the version that was just installed
@@ -152,6 +154,7 @@ impl NodeManager {
             auto_pause: watch::Sender::new(config.auto_pause),
             changing_nodes: Mutex::new(()),
             downloader: Downloader::new(),
+            chat_device: Default::default(),
             shutdown: tokio::sync::Notify::new(),
             restart: tokio::sync::Notify::new(),
             update: Default::default(),
@@ -497,14 +500,30 @@ impl NodeManager {
         model_source: Option<&str>,
         crash_tx: tokio::sync::mpsc::Sender<String>,
     ) -> Result<Engine> {
-        let (mut bin_path, mut model_path) = (None, None);
+        let (mut bin_path, mut model_path, mut vision_path) = (None, None, None);
         if !self.mock_mode && self.local_api_url.is_none() {
-            bin_path = Some(
-                LlamaInstaller::ensure_installed(&self.work_dir)
-                    .await
-                    .map_err(|e| anyhow!("Could not install llama.cpp: {}", e))?,
-            );
-            model_path = Some(self.resolve_model_path(model_source).await?);
+            let binary = LlamaInstaller::ensure_installed(&self.work_dir)
+                .await
+                .map_err(|e| anyhow!("Could not install llama.cpp: {}", e))?;
+            let program = binary.clone();
+            let device = tokio::task::spawn_blocking(move || LlamaInstaller::device(&program)).await?;
+            info!("Chat models run on {}.", device.as_deref().unwrap_or("the processor, because no usable graphics card was found"));
+            *self.chat_device.lock().unwrap_or_else(|e| e.into_inner()) = Some(device);
+            bin_path = Some(binary);
+            let (source, vision) = model_source.map(models::split_vision).unzip();
+            model_path = Some(self.resolve_model_path(source).await?);
+            let own = vision.flatten().map(String::from);
+            let suggested = own.is_none().then(|| source.and_then(models::find)?.vision).flatten();
+            let is_own = own.is_some();
+            if let Some(vision) = own.or(suggested) {
+                // With its folders, because these files have the same name everywhere
+                match image_models::resolve(&vision, &self.work_dir.join("models").join("vision"), &self.downloader).await {
+                    Ok(path) => vision_path = Some(path),
+                    Err(e) if is_own => return Err(e),
+                    // The model can still chat
+                    Err(e) => warn!("This model cannot see pictures for now: {e}"),
+                }
+            }
         }
         let manager = Arc::new(LlamaManager::new(
             self.work_dir.clone(),
@@ -512,7 +531,7 @@ impl NodeManager {
             self.mock_mode,
             bin_path,
             model_path,
-        ));
+        ).with_vision(vision_path));
         manager.set_crash_sender(crash_tx).await;
         if let Some(model) = model_source.and_then(models::find) {
             *manager.model_args.lock().await = model.args;
@@ -595,6 +614,7 @@ impl NodeManager {
     async fn give_place(&self, engine: Engine, try_out: bool) -> Result<Worker> {
         let place = self.memory.add(engine.program(), &self.work_dir).await;
         if try_out {
+            set_step(Some("Loading the model"));
             if let Err(e) = place.try_out().await {
                 place.remove().await;
                 return Err(e);
@@ -679,6 +699,8 @@ impl NodeManager {
         }
 
         let _changing = self.changing_nodes.lock().await;
+        let _step = ClearStep;
+        set_step(Some("Preparing"));
         if !persist {
             // It may have been stopped or removed while this waited
             let config = Self::load_config_file(&self.config_path());

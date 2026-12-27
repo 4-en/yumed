@@ -1,13 +1,56 @@
 use crate::gguf::{self, ModelSize};
 use crate::sidecar::Sidecar;
 use crate::tools::{self, ImageCall, ToolUse, Tools};
-use anyhow::{anyhow, Result};
+use crate::written_calls::TextFilter;
+use anyhow::{anyhow, bail, Result};
+use base64::prelude::*;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, OnceCell};
 use tracing::{info, warn};
+
+const MAX_PICTURES: usize = 8;
+const MAX_PICTURE_BYTES: usize = 1_000_000;
+
+/// Checks the pictures that belong to messages. Browsers only send some to models that can see them.
+pub fn check_pictures(messages: &[Value], can_see: bool) -> Result<()> {
+    let pictures: Vec<&Value> = messages.iter().filter_map(|m| m["images"].as_array()).flatten().collect();
+    if pictures.is_empty() {
+        return Ok(());
+    }
+    if !can_see {
+        bail!("This model cannot see pictures");
+    }
+    if pictures.len() > MAX_PICTURES {
+        bail!("At most {MAX_PICTURES} pictures can be sent at once");
+    }
+    for picture in pictures {
+        let data = picture.as_str().and_then(|p| BASE64_STANDARD.decode(p).ok());
+        if !data.is_some_and(|d| d.len() <= MAX_PICTURE_BYTES && crate::sd_manager::is_image(&d)) {
+            bail!("Pictures have to be PNG, JPEG or WebP files of at most 1 MB");
+        }
+    }
+    Ok(())
+}
+
+/// Puts pictures into the content, which is where llama-server expects them.
+fn with_pictures(messages: &[Value]) -> Vec<Value> {
+    let mut messages = messages.to_vec();
+    for message in &mut messages {
+        let Some(Value::Array(pictures)) = message.as_object_mut().and_then(|m| m.remove("images")) else { continue };
+        let mut parts: Vec<Value> = pictures
+            .iter()
+            .filter_map(|p| p.as_str())
+            // The real type is recognized from the data
+            .map(|p| json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{p}") } }))
+            .collect();
+        parts.push(json!({ "type": "text", "text": message["content"] }));
+        message["content"] = json!(parts);
+    }
+    messages
+}
 
 /// A piece of a reply, in the order in which the user should see them.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +104,16 @@ impl Answer {
     }
 }
 
+/// Some models repeat the same sentences until their memory is full. True if a text ends with at least four
+/// copies of a longer part, which are 2000 bytes or more together. Lists and tables rarely look like that.
+fn is_stuck(text: &str) -> bool {
+    let text = text.as_bytes();
+    (80..=1500).any(|part: usize| {
+        let needed = (part * 3).max(2000 - part);
+        text.len() >= needed + part && (text.len() - needed..text.len()).rev().all(|i| text[i] == text[i - part])
+    })
+}
+
 pub struct LlamaManager {
     pub tools: Tools,
     /// Options that suit the model
@@ -70,6 +123,8 @@ pub struct LlamaManager {
     pub work_dir: PathBuf,
     bin_path: PathBuf,
     model_path: PathBuf,
+    /// Lets the model see pictures
+    vision_path: Option<PathBuf>,
     model_size: OnceCell<Option<ModelSize>>,
     local_api_url: Option<String>,
     mock: bool,
@@ -96,6 +151,7 @@ impl LlamaManager {
             work_dir,
             bin_path,
             model_path,
+            vision_path: None,
             model_size: OnceCell::new(),
             local_api_url,
             mock,
@@ -107,6 +163,14 @@ impl LlamaManager {
                 .build()
                 .unwrap_or_default(),
         }
+    }
+
+    pub fn with_vision(self, vision_path: Option<PathBuf>) -> Self {
+        Self { vision_path, ..self }
+    }
+
+    pub fn can_see(&self) -> bool {
+        self.mock || self.vision_path.is_some()
     }
 
     pub async fn set_crash_sender(&self, tx: tokio::sync::mpsc::Sender<String>) {
@@ -147,6 +211,9 @@ impl LlamaManager {
         // graphics memory. llama.cpp itself decides how much of the model fits on the card.
         cmd.arg("--ctx-size").arg("32768");
         cmd.args(self.model_args.lock().await.iter());
+        if let Some(vision) = &self.vision_path {
+            cmd.arg("--mmproj").arg(vision);
+        }
 
         let is_verbose = std::env::var("YUME_LLAMA_VERBOSE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -183,7 +250,11 @@ impl LlamaManager {
         if self.is_external() {
             return 0.0;
         }
-        std::fs::metadata(&self.model_path).map_or(0.0, |file| file.len() as f64 / 1e9 * 1.1 + 2.0)
+        let size = |path: &PathBuf| std::fs::metadata(path).map_or(0.0, |file| file.len() as f64 / 1e9 * 1.1);
+        match size(&self.model_path) {
+            0.0 => 0.0,
+            model => model + self.vision_path.as_ref().map_or(0.0, size) + 2.0,
+        }
     }
 
     /// The size of the model, if it is known. Read from its file once.
@@ -232,6 +303,7 @@ impl LlamaManager {
         F: FnMut(ReplyPart) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        check_pictures(&messages, self.can_see())?;
         if self.mock {
             self.stream_mock_response(&messages, &tools, on_part).await
         } else {
@@ -253,7 +325,10 @@ impl LlamaManager {
         Fut: std::future::Future<Output = Result<()>>,
     {
         let prompt = messages.last().and_then(|m| m["content"].as_str()).unwrap_or_default();
-        let text = format!("Pong: {}", prompt);
+        let mut text = format!("Pong: {}", prompt);
+        if let Some(pictures) = messages.last().and_then(|m| m["images"].as_array()) {
+            text += &format!(" ({} pictures)", pictures.len());
+        }
 
         // Shows how a tool looks in the web app, without using it
         if let Some(query) = prompt.strip_prefix("search ").filter(|_| tools::contains(tools, tools::WEB_SEARCH)) {
@@ -332,17 +407,27 @@ impl LlamaManager {
         let mut uses = 0;
         let mut has_image = false;
         let mut usage = Some(Usage::default());
+        // Also used for the last answer, where the tools are not offered anymore
+        let mut filter = TextFilter::new(&tools);
         loop {
             if uses >= tools::MAX_USES {
                 tools.clear();
                 tools::ask_for_answer(&mut messages, asked, &results, has_image);
             }
-            let mut payload = json!({ "model": "local-model", "messages": messages, "stream": true });
+            let mut payload = json!({ "model": "local-model", "messages": with_pictures(&messages), "stream": true });
             payload["stream_options"] = json!({ "include_usage": true });
             if !tools.is_empty() {
                 payload["tools"] = json!(tools);
             }
-            let answer = self.stream_completion(&endpoint, payload, &mut on_part).await?;
+            let mut answer = self.stream_completion(&endpoint, payload, &mut filter, &mut on_part).await?;
+            let (rest, written_call) = filter.finish();
+            if !rest.is_empty() {
+                answer.text.push_str(&rest);
+                on_part(ReplyPart::Text(rest)).await?;
+            }
+            if answer.calls.is_empty() {
+                answer.calls.extend(written_call);
+            }
             // A partial sum would be misleading
             usage = usage.zip(answer.usage).map(|(a, b)| Usage {
                 input_tokens: a.input_tokens.saturating_add(b.input_tokens),
@@ -424,7 +509,13 @@ impl LlamaManager {
         Ok(answer["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string())
     }
 
-    async fn stream_completion<F, Fut>(&self, endpoint: &str, mut payload: Value, on_part: &mut F) -> Result<Answer>
+    async fn stream_completion<F, Fut>(
+        &self,
+        endpoint: &str,
+        mut payload: Value,
+        filter: &mut TextFilter,
+        on_part: &mut F,
+    ) -> Result<Answer>
     where
         F: FnMut(ReplyPart) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
@@ -470,6 +561,7 @@ impl LlamaManager {
         let mut buffer: Vec<u8> = Vec::new();
         let mut answer = Answer::default();
         let mut writing_since: Option<std::time::Instant> = None;
+        let mut checked = 0;
         while let Some(item) = stream.next().await {
             let bytes = item.map_err(|e| anyhow!("Error streaming response: {}", e))?;
             buffer.extend_from_slice(&bytes);
@@ -503,14 +595,42 @@ impl LlamaManager {
                     answer.add_call(call);
                 }
                 if let Some(token) = delta["content"].as_str() {
-                    if !token.is_empty() {
-                        answer.text.push_str(token);
-                        on_part(ReplyPart::Text(token.to_string())).await?;
+                    let text = filter.push(token);
+                    if !text.is_empty() {
+                        answer.text.push_str(&text);
+                        on_part(ReplyPart::Text(text)).await?;
+                    }
+                    if answer.text.len() >= checked + 200 {
+                        checked = answer.text.len();
+                        if is_stuck(&answer.text) {
+                            // This also ends the request, so the model stops writing
+                            warn!("Stopped a reply, because the model only repeated itself.");
+                            on_part(ReplyPart::Text("\n\n*(Stopped, because the model only repeated itself.)*".into())).await?;
+                            return Ok(answer);
+                        }
                     }
                 }
             }
         }
 
         Ok(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_stuck;
+
+    #[test]
+    fn notices_a_model_that_only_repeats_itself() {
+        let part = "The animal in the photo is a fox. The recipe is for a plum cake.\n\nThe fox sits next to a sign – a small one.\n\n";
+        assert!(is_stuck(&format!("Hello! {}", part.repeat(20))));
+        assert!(is_stuck(&format!("{}The animal", part.repeat(20))));
+        assert!(!is_stuck(&part.repeat(3)));
+        assert!(!is_stuck(&format!("{}And that was all.", part.repeat(20))));
+        // Similar lines are normal
+        let rows: String = (0..200).map(|i| format!("| Row {i} | the same words in every row of this long table, only the number differs |\n")).collect();
+        assert!(!is_stuck(&rows));
+        assert!(!is_stuck(""));
     }
 }

@@ -20,15 +20,14 @@ impl HardwareBackend {
 
         #[cfg(not(target_os = "macos"))]
         {
-            // Check for NVIDIA CUDA via nvidia-smi command or environment
-            if std::process::Command::new("nvidia-smi").output().is_ok() {
+            // The tool can be there without a working driver
+            if nvidia_cards().is_some() {
                 info!("Detected NVIDIA GPU (nvidia-smi) - using CUDA backend.");
                 return HardwareBackend::Cuda;
             }
-
-            // Fallback to CPU
-            info!("No discrete GPU acceleration found - using CPU backend.");
-            HardwareBackend::Cpu
+            // Works with AMD and Intel. Without any card, it uses the CPU.
+            info!("No NVIDIA card found - using Vulkan backend.");
+            HardwareBackend::Vulkan
         }
     }
 }
@@ -59,6 +58,15 @@ pub fn parse_nvidia_smi(text: &str) -> Option<(String, f64)> {
     Some((name, cards.iter().map(|(_, mib)| mib / 1024.0).sum()))
 }
 
+/// Nothing without a working driver
+fn nvidia_cards() -> Option<(String, f64)> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    parse_nvidia_smi(&String::from_utf8_lossy(&output.stdout))
+}
+
 impl System {
     pub fn detect(work_dir: &Path) -> Self {
         let ram_gb = sysinfo::System::new().map_or(0.0, |mut system| {
@@ -70,11 +78,7 @@ impl System {
             // The memory is shared, and macOS lets the graphics part use about two thirds of it
             Some(("Apple Silicon".to_string(), ram_gb * 0.67))
         } else {
-            std::process::Command::new("nvidia-smi")
-                .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
-                .output()
-                .ok()
-                .and_then(|out| parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout)))
+            nvidia_cards()
         };
         let (gpu, gpu_memory_gb) = gpu.unzip();
         Self { gpu, gpu_memory_gb, ram_gb, free_disk_gb: free_disk_bytes(work_dir).map(|b| b as f64 / GB) }

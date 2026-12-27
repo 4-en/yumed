@@ -18,6 +18,9 @@ pub struct Model {
     pub name: String,
     pub description: String,
     pub source: String,
+    /// The file that lets it see pictures, if it can
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<String>,
     pub download_gb: f64,
     /// Graphics memory it needs, including a normal conversation
     pub memory_gb: f64,
@@ -39,6 +42,14 @@ pub enum Fit {
 
 pub fn all() -> Vec<Model> {
     serde_json::from_str(MODELS).expect("models.json is checked by a test")
+}
+
+/// Splits `path:/model.gguf;vision=path:/mmproj.gguf` into the model and the file that lets it see pictures.
+pub fn split_vision(source: &str) -> (&str, Option<&str>) {
+    match source.split_once(";vision=") {
+        Some((model, vision)) => (model.trim(), Some(vision.trim()).filter(|v| !v.is_empty())),
+        None => (source, None),
+    }
 }
 
 /// The suggested model with this source, if it is one.

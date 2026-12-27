@@ -111,6 +111,12 @@ pub struct RequestBody {
     /// Asks what an image or video node can do, see `Options`
     #[serde(default)]
     pub image_options: bool,
+    /// A random ID for an image or video, see `jobs`. Without one of them, it asks for the job with this ID.
+    #[serde(default)]
+    pub job: Option<String>,
+    /// Stops the job, or forgets its result
+    #[serde(default)]
+    pub forget: bool,
 }
 
 #[derive(Deserialize)]
@@ -378,8 +384,13 @@ impl ReplySealer {
         self.seal(client_id, &json!({ "tool": tool }))
     }
 
-    pub fn progress(&mut self, client_id: &str, progress: &Progress) -> Result<Value> {
-        self.seal(client_id, &json!({ "progress": progress }))
+    /// `is_kept`: whether the browser can come back for the result
+    pub fn progress(&mut self, client_id: &str, progress: &Progress, is_kept: bool) -> Result<Value> {
+        let mut part = json!({ "progress": progress });
+        if is_kept {
+            part["progress"]["kept"] = json!(true);
+        }
+        self.seal(client_id, &part)
     }
 
     pub fn options(&mut self, client_id: &str, options: &Options) -> Result<Value> {

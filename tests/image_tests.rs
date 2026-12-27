@@ -182,6 +182,9 @@ fn options() -> Options {
         schedulers: vec!["karras".into()],
         loras: vec![Lora { id: "ab12".into(), name: "Style".into(), file: "Style.safetensors".into() }],
         max_steps: MAX_STEPS,
+        max_pixels: 4096 * 4096,
+        latent_scaling: true,
+        upscalers: vec!["Lanczos".into(), "Latent (bicubic antialiased)".into()],
         ..Options::default()
     }
 }
@@ -209,13 +212,60 @@ fn requests_are_checked_and_rebuilt() {
     assert_eq!(body["embed_image_metadata"], false);
     assert_eq!(check(json!({ "prompt": "x" })).unwrap()["sample_params"]["sample_steps"], 24);
 
+    let latent = json!({
+        "prompt": "x", "width": 2048, "height": 1536, "steps": 20, "init_image": png, "strength": 0.6, "latent_from": [1024, 768]
+    });
+    let enlarged = check(latent.clone()).unwrap();
+    assert_eq!((&enlarged["width"], &enlarged["height"], &enlarged["strength"]), (&json!(1024), &json!(768), &json!(0.0)));
+    assert_eq!((&enlarged["hires"]["target_width"], &enlarged["hires"]["target_height"]), (&json!(2048), &json!(1536)));
+    assert_eq!((&enlarged["hires"]["denoising_strength"], &enlarged["hires"]["steps"]), (&json!(0.6), &json!(12)));
+    assert!(enlarged["vae_tiling_params"].is_object());
+    for (key, value) in [("latent_from", json!([4096, 768])), ("init_image", Value::Null), ("mask_image", json!(mask(2048, 1536)))] {
+        let mut wrong = latent.clone();
+        wrong[key] = value;
+        let error = check(wrong).unwrap_err().to_string();
+        assert!(error.contains("Latent scaling") || error.contains("only be enlarged"), "{error}");
+    }
+
+    let hires = json!({ "from": [1024, 768], "upscaler": "Lanczos", "strength": 0.5 });
+    let large = |hires: Value| json!({ "prompt": "x", "width": 2048, "height": 1536, "steps": 20, "hires": hires });
+    let fixed = check(large(hires.clone())).unwrap();
+    assert_eq!((&fixed["width"], &fixed["hires"]["target_width"]), (&json!(1024), &json!(2048)));
+    assert_eq!((&fixed["hires"]["upscaler"], &fixed["hires"]["steps"]), (&json!("Lanczos"), &json!(10)));
+    assert!(fixed["vae_tiling_params"].is_object() && fixed.get("strength").is_none());
+    for (key, value, expected) in [
+        ("steps", json!(7), None),
+        ("steps", json!(51), Some("steps")),
+        ("strength", json!(1.5), Some("strength")),
+        ("upscaler", json!("/etc/passwd"), Some("not possible")),
+        ("from", json!([2048, 2048]), Some("only be enlarged")),
+        ("from", json!([8, 8]), Some("from 256")),
+    ] {
+        let mut changed = hires.clone();
+        changed[key] = value;
+        match (check(large(changed)), expected) {
+            (Ok(body), None) => assert_eq!(body["hires"]["steps"], 7),
+            (Err(error), Some(expected)) => assert!(error.to_string().contains(expected), "{error}"),
+            (result, _) => panic!("{key}: {result:?}"),
+        }
+    }
+    let mut both = large(hires);
+    both["init_image"] = json!(png);
+    assert!(check(both).is_err());
+
+    let rounded = check(json!({ "prompt": "x", "width": 1920, "height": 1080 })).unwrap();
+    assert_eq!((&rounded["width"], &rounded["height"]), (&json!(1920), &json!(1088)));
+    assert!(rounded["vae_tiling_params"].is_object() && body.get("vae_tiling_params").is_none());
+    let large = serde_json::from_value(json!({ "prompt": "x", "width": 4096, "height": 4096 })).unwrap();
+    assert!(build_request(&large, 5, &options()).is_ok());
+    let guest = Options { max_pixels: 1536 * 1024, ..options() };
+    assert!(build_request(&large, 5, &guest).unwrap_err().to_string().contains("too large"));
+
     for (wrong, expected) in [
         (json!({ "prompt": "  " }), "missing"),
         (json!({ "prompt": "ä".repeat(2001) }), "longer"),
-        (json!({ "prompt": "x", "width": 1000 }), "multiples"),
-        (json!({ "prompt": "x", "width": 0 }), "multiples"),
-        (json!({ "prompt": "x", "height": 4096 }), "multiples"),
-        (json!({ "prompt": "x", "width": 1536, "height": 1536 }), "too large"),
+        (json!({ "prompt": "x", "width": 0 }), "from 256 to 4096"),
+        (json!({ "prompt": "x", "height": 4160 }), "from 256 to 4096"),
         (json!({ "prompt": "x", "steps": 0 }), "steps"),
         (json!({ "prompt": "x", "steps": 51 }), "steps"),
         (json!({ "prompt": "x", "guidance": -1 }), "Guidance"),
@@ -238,6 +288,13 @@ fn requests_are_checked_and_rebuilt() {
     assert!(serde_json::from_value::<ImageRequest>(json!({ "prompt": "x", "lora": [] })).is_err());
 
     // Some models only work with their own number of steps
+    let request: ImageRequest = serde_json::from_value(json!({ "prompt": "x", "reference_images": [png, png] })).unwrap();
+    assert!(build_request(&request, 1, &options()).unwrap_err().to_string().contains("0 reference images"));
+    let able = Options { max_references: 2, ..options() };
+    assert_eq!(build_request(&request, 1, &able).unwrap()["ref_images"], json!([png, png]));
+    let text = ImageRequest { reference_images: vec![BASE64_STANDARD.encode("text")], ..request };
+    assert!(build_request(&text, 1, &able).unwrap_err().to_string().contains("PNG, JPEG or WebP"));
+
     let fixed = Options { fixed_steps: true, ..options() };
     let request = serde_json::from_value(json!({ "prompt": "x", "steps": 9 })).unwrap();
     assert_eq!(build_request(&request, 1, &fixed).unwrap()["sample_params"]["sample_steps"], 24);
@@ -261,6 +318,62 @@ async fn video_node_answers_encrypted_requests() {
         let (parts, _) = browser.ask(wrong, false).await;
         assert!(!error(&parts).is_empty());
     }
+}
+
+#[tokio::test]
+async fn results_wait_for_browsers_that_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(NodeManager::new(dir.path().into(), true, None));
+    let mut browser = Browser::connect(&manager, "image", "image", None).await;
+    let job = "0123456789abcdef0123456789abcdef";
+    // The browser is gone right after it asked
+    let (id, ..) = browser.send(json!({ "image": { "prompt": "x", "seed": 7 }, "job": job }), false).await;
+    let cancel = json!({ "client_id": id, "type": "cancel" }).to_string();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    browser.socket.send(Message::Text(cancel)).await.unwrap();
+
+    let (parts, _) = browser.ask(json!({ "job": job }), false).await;
+    assert!(image(&parts).starts_with(b"RIFF"));
+    assert!(parts.iter().any(|p| p["image"]["seed"] == 7));
+    assert!(parts.iter().filter(|p| p.get("progress").is_some()).all(|p| p["progress"]["kept"] == true));
+    // Again, for example if the connection was lost while it was sent. Asking twice does not create it twice.
+    for again in [json!({ "job": job }), json!({ "image": { "prompt": "x", "seed": 8 }, "job": job })] {
+        let (parts, _) = browser.ask(again, false).await;
+        assert!(parts.iter().any(|p| p["image"]["seed"] == 7));
+    }
+    browser.ask(json!({ "job": job, "forget": true }), false).await;
+    for wrong in [json!({ "job": job }), json!({ "job": "" })] {
+        let (parts, _) = browser.ask(wrong, false).await;
+        assert!(error(&parts).contains("no longer has"));
+    }
+    let (parts, _) = browser.ask(json!({ "image": { "prompt": "x" }, "job": "short" }), false).await;
+    assert!(error(&parts).contains("ID"));
+
+    // Without an ID, nothing says that it is kept
+    let (parts, _) = browser.ask(json!({ "image": { "prompt": "x" } }), false).await;
+    assert!(parts.iter().all(|p| p["progress"].get("kept").is_none()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn forgets_and_stops_jobs() {
+    use yume_engine::jobs::{Jobs, State, KEEP};
+    use yume_engine::sd_manager::Image;
+    let jobs = Jobs::default();
+    let (a, b) = ("a".repeat(32), "b".repeat(32));
+    let done = Image { format: "webp", data: vec![1], seed: 1, generation_ms: 1 };
+    let mut state = jobs.start(&a, |_| async move { Ok(done) }).unwrap();
+    state.changed().await.unwrap();
+    assert!(matches!(&*state.borrow(), State::Finished(Ok(_))));
+    tokio::time::sleep(KEEP - Duration::from_secs(1)).await;
+    assert!(jobs.find(&a).is_ok());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(jobs.find(&a).is_err());
+
+    let mut endless = jobs.start(&b, |_| std::future::pending()).unwrap();
+    tokio::time::sleep(KEEP * 2).await;
+    assert!(jobs.find(&b).is_ok(), "running jobs stay");
+    jobs.remove(&b);
+    assert!(endless.changed().await.is_err(), "stopped");
 }
 
 #[test]
@@ -335,10 +448,22 @@ fn image_model_sources() {
     assert_eq!(own.lora_dir.as_deref(), Some(Path::new("/loras")));
     assert_eq!((own.defaults.steps, own.defaults.guidance), (30, 6.0));
     assert_eq!(own.defaults.size, 1024);
+    for (source, count) in [
+        ("image:flux2-klein-4b", 4),
+        ("image:z-image-turbo", 0),
+        ("path:/flux2/sdxl.safetensors", 0),
+        ("diffusion=path:/qwen-image-2.1-turbo-Q6_K.gguf", 0),
+        ("diffusion=path:/qwen-image-2.1-turbo-Q6_K.gguf;vision=path:/mmproj.gguf", 4),
+        ("diffusion=hf:a/b/Qwen_Image_Edit-2509.gguf;vision=path:/mmproj.gguf", 4),
+        ("path:/renamed.safetensors;references=1", 1),
+    ] {
+        assert_eq!(Spec::parse(source).unwrap().max_references(), count, "{source}");
+    }
     assert_eq!(Spec::parse("path:/sd15;size=512").unwrap().defaults.size, 512);
+    assert_eq!(Spec::parse("path:/sd15;size=500").unwrap().defaults.size, 512, "the nearest one that works");
     let parts = Spec::parse("diffusion=hf:a/b/c.gguf;text_encoder=path:/t.gguf;vae=path:/v.safetensors;steps=8;guidance=1").unwrap();
     assert_eq!(parts.files.diffusion.as_deref(), Some("hf:a/b/c.gguf"));
-    for wrong in ["", "image:unknown", "steps=5", "path:/a;steps=0", "path:/a;steps=many", "path:/a;guidance=NaN", "path:/a;output=/etc", "path:/a;size=500", "path:/a;size=1536"] {
+    for wrong in ["", "image:unknown", "steps=5", "path:/a;steps=0", "path:/a;steps=many", "path:/a;guidance=NaN", "path:/a;output=/etc", "path:/a;size=1536"] {
         assert!(Spec::parse(wrong).is_err(), "{wrong}");
     }
     for wrong in ["hf:a/b", "hf:../../x/y", "hf:a/b/../../../c"] {

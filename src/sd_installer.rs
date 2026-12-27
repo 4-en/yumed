@@ -78,6 +78,7 @@ pub async fn ensure_installed(work_dir: &Path) -> Result<PathBuf> {
         let url = format!("https://github.com/leejet/stable-diffusion.cpp/releases/download/{RELEASE}/{file}");
         let archive = work_dir.join("bin").join("sd").join("sd_release.zip");
         Downloader::new().download_file(&url, &archive).await?;
+        crate::downloader::set_step(Some("Unpacking stable-diffusion.cpp"));
         let (from, to) = (archive.clone(), dir.clone());
         let result = tokio::task::spawn_blocking(move || unpack(&from, sha256, &to)).await?;
         let _ = std::fs::remove_file(&archive);

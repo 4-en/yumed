@@ -461,7 +461,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         if let Some(ref node_id) = args.start {
-            match http_client.start_node(node_id.trim()).await {
+            match show_progress(&http_client, http_client.start_node(node_id.trim())).await {
                 Ok(msg) => println!("✓ {}", msg),
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -524,6 +524,7 @@ async fn main() -> anyhow::Result<()> {
                                 println!("   Key fingerprint: {}", fingerprint);
                             }
                         }
+                        print_device(&http_client).await;
                     }
                 }
                 Err(e) => eprintln!("Error: {}", e),
@@ -536,8 +537,11 @@ async fn main() -> anyhow::Result<()> {
             payload.relay_url = payload.relay_url.or(Some(args.relay));
             payload.node_type = args.node_type.or(payload.node_type);
             payload.storage = storage_options;
-            match http_client.connect_node(&payload).await {
-                Ok(msg) => println!("✓ {}", msg),
+            match show_progress(&http_client, http_client.connect_node(&payload)).await {
+                Ok(msg) => {
+                    println!("✓ {}", msg);
+                    print_device(&http_client).await;
+                }
                 Err(e) => {
                     eprintln!("Error: {}", e);
                     std::process::exit(1);
@@ -691,6 +695,57 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("The new version could not be started: {}", update::restart(&command));
     }
     Ok(())
+}
+
+/// Says what yumed does until `work` is done, since a download can take an hour.
+async fn show_progress<T>(client: &LocalDaemonClient, work: impl std::future::Future<Output = T>) -> T {
+    use std::io::{IsTerminal, Write};
+    let is_terminal = std::io::stdout().is_terminal();
+    println!("Setting up the node. You can close this window; yumed continues in the background.");
+    let mut shown = String::new();
+    let mut since = std::time::Instant::now();
+    let mut work = std::pin::pin!(work);
+    let result = loop {
+        tokio::select! {
+            result = &mut work => break result,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+        let Ok(status) = client.list_nodes().await else { continue };
+        let is_download = status.download.is_some();
+        let text = match status.download {
+            Some(download) => download.describe(),
+            None => status.step.unwrap_or_else(|| "Working".to_string()),
+        };
+        // In a file, only what is new. Not each percent of a download.
+        let name = if is_download { text.split(':').next().unwrap_or_default().to_string() } else { text.clone() };
+        let is_new = name != shown;
+        if is_new {
+            shown = name;
+            since = std::time::Instant::now();
+        }
+        if is_terminal {
+            let time = if is_download { String::new() } else { format!("... {} s", since.elapsed().as_secs()) };
+            print!("\r\x1b[K{text}{time}");
+            let _ = std::io::stdout().flush();
+        } else if is_new {
+            println!("{shown}...");
+        }
+    };
+    if is_terminal {
+        print!("\r\x1b[K");
+    }
+    result
+}
+
+/// Otherwise nobody notices that a driver is missing, only that the answers are slow.
+async fn print_device(client: &LocalDaemonClient) {
+    let Ok(status) = client.list_nodes().await else { return };
+    if let Some(card) = status.chat_device {
+        println!("Chat models use the graphics card: {card}");
+    } else if status.chat_uses_cpu {
+        println!("Chat models run on the processor, because no usable graphics card was found.");
+        println!("If this computer has one, install or update its driver and restart the computer.");
+    }
 }
 
 /// Ctrl+C, or being stopped by the system, for example by systemd.

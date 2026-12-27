@@ -28,6 +28,9 @@ pub struct Files {
     pub diffusion: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_encoder: Option<String>,
+    /// Lets the text encoder see pictures. Qwen Image needs it for reference images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<String>,
     /// The text encoder of Wan
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t5xxl: Option<String>,
@@ -148,9 +151,30 @@ pub struct Spec {
     /// Only known for suggested models
     pub memory_gb: Option<f64>,
     pub video: Option<VideoFormat>,
+    /// How many reference images it takes, if the owner said so
+    pub references: Option<u32>,
 }
 
+/// How many reference images a model takes. sd-server ignores them for all others.
+pub const MAX_REFERENCES: u32 = 4;
+
 impl Spec {
+    /// Decided by the names of its files, because nothing else says it.
+    pub fn max_references(&self) -> u32 {
+        if self.video.is_some() {
+            return 0;
+        }
+        if let Some(count) = self.references {
+            return count.min(MAX_REFERENCES);
+        }
+        let names = [&self.files.diffusion, &self.files.checkpoint].into_iter().flatten();
+        let names: String = names.map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f).to_lowercase().replace(['_', '.', ' '], "-")).collect();
+        let has = |words: &[&str]| words.iter().any(|w| names.contains(w));
+        let takes_them = has(&["flux-2", "flux2", "klein", "kontext"])
+            || (self.files.vision.is_some() && has(&["qwen-image-2-1", "qwen-image-edit"]));
+        if takes_them { MAX_REFERENCES } else { 0 }
+    }
+
     /// Reads the source of a node: `image:<id>` or `video:<id>` for a suggested model, one checkpoint, or several
     /// settings such as `diffusion=hf:...;text_encoder=path:...;vae=...;steps=8;guidance=1`.
     pub fn parse(source: &str) -> Result<Self> {
@@ -184,6 +208,7 @@ impl Spec {
                 "checkpoint" => spec.files.checkpoint = text(),
                 "diffusion" => spec.files.diffusion = text(),
                 "text_encoder" => spec.files.text_encoder = text(),
+                "vision" => spec.files.vision = text(),
                 "vae" => spec.files.vae = text(),
                 "loras" => {
                     let path = value.trim();
@@ -197,6 +222,7 @@ impl Spec {
                 "negative" => spec.defaults.negative_prompt = value.trim().into(),
                 "size" => spec.defaults.size = value.trim().parse().with_context(invalid)?,
                 "sigmas" => spec.sigmas = text(),
+                "references" => spec.references = Some(value.trim().parse().with_context(invalid)?),
                 _ => bail!("Unknown setting '{key}' for an image model"),
             }
         }
@@ -208,7 +234,7 @@ impl Spec {
         {
             bail!("The default steps or guidance of the image model are out of range");
         }
-        crate::sd_manager::check_size(spec.defaults.size, spec.defaults.size)?;
+        spec.defaults.size = crate::sd_manager::fit_size(spec.defaults.size, spec.defaults.size, crate::sd_manager::MAX_GUEST_PIXELS)?.0;
         Ok(spec)
     }
 }
@@ -219,6 +245,7 @@ pub struct LocalFiles {
     pub checkpoint: Option<PathBuf>,
     pub diffusion: Option<PathBuf>,
     pub text_encoder: Option<PathBuf>,
+    pub vision: Option<PathBuf>,
     pub t5xxl: Option<PathBuf>,
     pub connectors: Option<PathBuf>,
     pub vae: Option<PathBuf>,
@@ -226,7 +253,9 @@ pub struct LocalFiles {
 
 impl LocalFiles {
     pub fn all(&self) -> impl Iterator<Item = &PathBuf> {
-        [&self.checkpoint, &self.diffusion, &self.text_encoder, &self.t5xxl, &self.connectors, &self.vae].into_iter().flatten()
+        [&self.checkpoint, &self.diffusion, &self.text_encoder, &self.vision, &self.t5xxl, &self.connectors, &self.vae]
+            .into_iter()
+            .flatten()
     }
 }
 
@@ -237,6 +266,7 @@ pub async fn download(files: &Files, work_dir: &Path, downloader: &Downloader) -
         (&files.checkpoint, &mut local.checkpoint),
         (&files.diffusion, &mut local.diffusion),
         (&files.text_encoder, &mut local.text_encoder),
+        (&files.vision, &mut local.vision),
         (&files.t5xxl, &mut local.t5xxl),
         (&files.connectors, &mut local.connectors),
         (&files.vae, &mut local.vae),
@@ -271,7 +301,7 @@ pub fn remote_file(source: &str) -> Result<Option<(String, PathBuf)>> {
     Ok(None)
 }
 
-async fn resolve(source: &str, dir: &Path, downloader: &Downloader) -> Result<PathBuf> {
+pub async fn resolve(source: &str, dir: &Path, downloader: &Downloader) -> Result<PathBuf> {
     let Some((url, file)) = remote_file(source)? else {
         let path = PathBuf::from(source.strip_prefix("path:").unwrap_or(source));
         // sd-server runs in another folder

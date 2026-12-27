@@ -6,6 +6,7 @@ pub mod engine;
 pub mod gguf;
 pub mod hardware;
 pub mod image_models;
+pub mod jobs;
 pub mod llama_installer;
 pub mod llama_manager;
 pub mod local_server;
@@ -18,5 +19,6 @@ pub mod sidecar;
 pub mod storage;
 pub mod tools;
 pub mod update;
+pub mod written_calls;
 
 pub const DEFAULT_RELAY_URL: &str = "wss://api.yume.host";

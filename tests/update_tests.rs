@@ -149,15 +149,22 @@ async fn updates_by_itself_only_if_that_is_wanted() {
     manager.updater = Some(updater(&url, &dir.path().join("yumed")));
     let manager = Arc::new(manager);
     // The attempt fails, which shows that there was one
-    let attempt = || async {
-        let _ = tokio::time::timeout(Duration::from_secs(1), manager.keep_updated(Duration::ZERO)).await;
-        manager.check_update(Duration::from_secs(60)).await
-    };
-    let info = attempt().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), manager.keep_updated(Duration::ZERO)).await;
+    let info = manager.check_update(Duration::from_secs(60)).await;
     assert_eq!((info.latest.as_deref(), info.auto, info.error), (Some("0.9.0"), false, None));
     manager.set_auto_update(true).unwrap();
-    let info = attempt().await;
-    assert!(info.auto && info.error.unwrap().contains("does not run"));
+    let running = Arc::clone(&manager);
+    tokio::spawn(async move { running.keep_updated(Duration::ZERO).await });
+    // Can take a while on a busy computer
+    for _ in 0..300 {
+        let info = manager.check_update(Duration::from_secs(60)).await;
+        if let Some(error) = info.error {
+            assert!(info.auto && error.contains("does not run"), "{error}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("there was no attempt");
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use crate::e2ee::{unix_now, Envelope, NodeIdentity, ReplySealer};
 use crate::engine::{Engine, Place, Status};
 use crate::llama_manager::{LlamaManager, ReplyPart};
+use crate::jobs::{Jobs, State};
 use crate::sd_manager::{Progress, SdManager};
 use crate::tools;
 use crate::storage::Storage;
@@ -44,7 +45,12 @@ pub enum Worker {
 impl Worker {
     pub async fn stop(&self) {
         match self {
-            Worker::Model { place, .. } => place.remove().await,
+            Worker::Model { engine, place } => {
+                if let Engine::Image(manager) = engine {
+                    manager.jobs.clear();
+                }
+                place.remove().await
+            }
             // Every change is complete once it was answered
             Worker::Storage(_) => {}
         }
@@ -71,6 +77,15 @@ pub struct RelayClient {
 enum Creation {
     Image(Value),
     Video(Value),
+}
+
+/// What a browser wants from an image or video node
+enum ImageWork {
+    Options,
+    /// With an ID, it does not end with the connection
+    Create(Creation, Option<String>),
+    Collect(String),
+    Forget(String),
 }
 
 impl RelayClient {
@@ -137,7 +152,11 @@ impl RelayClient {
         let (mut write, mut read) = ws_stream.split();
         let mut pairing_secret = self.pairing_secret.clone();
         let hello = |secret: &mut watch::Receiver<Option<String>>| {
-            let message = self.identity.hello(secret.borrow_and_update().as_deref());
+            let mut message = self.identity.hello(secret.borrow_and_update().as_deref());
+            // So that browsers only offer to send photos to models that can see them
+            if matches!(&self.worker, Worker::Model { engine: Engine::Text(manager), .. } if manager.can_see()) {
+                message["vision"] = json!(true);
+            }
             Message::Text(message.to_string().into())
         };
         write.send(hello(&mut pairing_secret)).await?;
@@ -282,25 +301,27 @@ impl RelayClient {
             }
         };
 
-        let is_image_request = request.image.is_some() || request.video.is_some() || request.image_options;
-        let creation = match (request.image, request.video) {
-            (Some(image), _) => Some(Creation::Image(image)),
-            (None, Some(video)) => Some(Creation::Video(video)),
-            _ => None,
+        let image_work = match (request.image, request.video, request.job) {
+            _ if request.image_options => Some(ImageWork::Options),
+            (Some(image), _, job) => Some(ImageWork::Create(Creation::Image(image), job)),
+            (None, Some(video), job) => Some(ImageWork::Create(Creation::Video(video), job)),
+            (None, None, Some(job)) if request.forget => Some(ImageWork::Forget(job)),
+            (None, None, Some(job)) => Some(ImageWork::Collect(job)),
+            (None, None, None) => None,
         };
-        let result = match &engine {
-            Engine::Image(manager) if is_image_request => {
+        let result = match (&engine, image_work) {
+            (Engine::Image(manager), Some(work)) => {
                 // Only the server knows whose node this is. It could lie, but only about this limit.
                 let is_guest = payload["guest"] == true;
-                Self::answer_image(&send, &place, manager, &client_id, creation, is_guest, &mut reply).await
+                Self::answer_image(&send, &place, manager, &client_id, work, is_guest, &mut reply).await
             }
-            Engine::Text(manager) if !is_image_request => {
+            (Engine::Text(manager), None) => {
                 let tools = tools::definitions(&request.tools, &request.tool_options);
                 let messages = request.messages;
                 Self::answer_text(&send, &place, Arc::clone(manager), &client_id, messages, tools, &mut reply).await
             }
-            Engine::Image(_) => Err(anyhow!("This node creates images or videos and cannot chat")),
-            Engine::Text(_) => Err(anyhow!("This node cannot create images or videos")),
+            (Engine::Image(_), None) => Err(anyhow!("This node creates images or videos and cannot chat")),
+            (Engine::Text(_), Some(_)) => Err(anyhow!("This node cannot create images or videos")),
         };
         if let Err(e) = result.map_err(|e| place.explain(e)) {
             error!("A request failed: {}", e);
@@ -313,13 +334,13 @@ impl RelayClient {
         Ok(())
     }
 
-    /// Creates an image or video, or tells what the node can do if there is no `request`.
+    /// Creates an image or video, or tells what the node can do.
     async fn answer_image<F, Fut>(
         send: &F,
         place: &Place,
-        manager: &SdManager,
+        manager: &Arc<SdManager>,
         client_id: &str,
-        request: Option<Creation>,
+        request: ImageWork,
         is_guest: bool,
         reply: &mut ReplySealer,
     ) -> Result<()>
@@ -327,38 +348,66 @@ impl RelayClient {
         F: Fn(Value) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let Some(request) = request else {
-            return send(reply.options(client_id, &manager.options(is_guest).await?)?).await;
+        let (creation, job) = match request {
+            ImageWork::Options => return send(reply.options(client_id, &manager.options(is_guest).await?)?).await,
+            ImageWork::Forget(id) => {
+                manager.jobs.remove(&id);
+                return Ok(());
+            }
+            ImageWork::Collect(id) => (None, Some(id)),
+            ImageWork::Create(creation, id) => (Some(creation), id),
         };
-        info!("Creating an image or video for client {}", client_id);
-        let invalid = |e| anyhow!("The request is not valid: {e}");
 
-        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<Progress>();
-        let work = async {
-            let _turn = place.turn().await?;
-            let on_progress = |progress| { let _ = progress_tx.send(progress); };
-            match request {
-                Creation::Image(value) => {
-                    manager.generate(serde_json::from_value(value).map_err(invalid)?, is_guest, on_progress).await
-                }
-                Creation::Video(value) => {
-                    manager.generate_video(serde_json::from_value(value).map_err(invalid)?, is_guest, on_progress).await
+        let _stop;
+        let is_kept = job.is_some();
+        let mut state = match (creation, job) {
+            (Some(creation), job) => {
+                info!("Creating an image or video for client {}", client_id);
+                let (place, manager_of_work) = (place.clone(), Arc::clone(manager));
+                let work = move |on_progress: Box<dyn Fn(Progress) + Send + Sync>| async move {
+                    let invalid = |e| anyhow!("The request is not valid: {e}");
+                    let work = async {
+                        let _turn = place.turn().await?;
+                        match creation {
+                            Creation::Image(value) => {
+                                let request = serde_json::from_value(value).map_err(invalid)?;
+                                manager_of_work.generate(request, is_guest, on_progress).await
+                            }
+                            Creation::Video(value) => {
+                                let request = serde_json::from_value(value).map_err(invalid)?;
+                                manager_of_work.generate_video(request, is_guest, on_progress).await
+                            }
+                        }
+                    };
+                    work.await.map_err(|e| place.explain(e).to_string())
+                };
+                match job {
+                    Some(id) => manager.jobs.start(&id, work)?,
+                    None => {
+                        let (state, stop) = Jobs::start_once(work);
+                        _stop = stop;
+                        state
+                    }
                 }
             }
+            (None, job) => manager.jobs.find(&job.unwrap_or_default())?,
         };
-        tokio::pin!(work);
-        let mut last = Progress { stage: "waiting", step: 0, total: 0, ahead: 0 };
+
         let mut ticks = interval(KEEP_ALIVE);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let result = loop {
+            // The first tick comes at once
             tokio::select! {
-                result = &mut work => break result,
-                Some(progress) = progress_rx.recv() => {
-                    last = progress;
+                changed = state.changed() => {
+                    changed.map_err(|_| anyhow!("This was stopped."))?;
                     ticks.reset();
-                    send(reply.progress(client_id, &last)?).await?;
                 }
-                _ = ticks.tick() => send(reply.progress(client_id, &last)?).await?,
+                _ = ticks.tick() => {}
+            }
+            let now = state.borrow_and_update().clone();
+            match now {
+                State::Running(progress) => send(reply.progress(client_id, &progress, is_kept)?).await?,
+                State::Finished(result) => break result,
             }
         };
 
@@ -368,7 +417,8 @@ impl RelayClient {
             stats["generation_ms"] = json!(image.generation_ms.next_multiple_of(100));
         }
         send(stats).await?;
-        for piece in reply.image(client_id, &result?) {
+        let image = result.map_err(|e| anyhow!(e))?;
+        for piece in reply.image(client_id, &image) {
             send(piece?).await?;
         }
         Ok(())

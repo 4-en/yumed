@@ -13,6 +13,9 @@ impl LlamaInstaller {
     pub const MIN_SUPPORTED_BUILD: u32 = 11960;
     /// Remembers where the CUDA libraries for the installed build can be downloaded
     const CUDA_RUNTIME_FILE: &'static str = "cuda-runtime.url";
+    /// Exists if the Vulkan build is installed, and says why
+    const VULKAN_FILE: &'static str = "vulkan.txt";
+    const NO_NVIDIA: &'static str = "no NVIDIA card";
 
     /// Ensures that llama.cpp server binary is available.
     /// Resolution strategy:
@@ -23,10 +26,58 @@ impl LlamaInstaller {
     /// 5. Build from source using CMake (with fallback to make).
     pub async fn ensure_installed(work_dir: &Path) -> Result<PathBuf> {
         let binary = Self::find_or_install(work_dir).await?;
-        if let Err(e) = Self::ensure_cuda_runtime(work_dir, &binary).await {
-            warn!("Models will run on the CPU, because the NVIDIA card could not be set up: {:#}", e);
+        let is_chosen = ["LLAMA_SERVER_PATH", "YUME_LLAMA_DOWNLOAD_URL"].iter().any(|name| std::env::var(name).is_ok());
+        if !is_chosen && binary.starts_with(work_dir) && !cfg!(target_os = "macos") {
+            if let Err(e) = Self::ensure_card_is_used(work_dir, &binary).await {
+                warn!("The graphics card could not be set up: {:#}", e);
+            }
         }
         Ok(binary)
+    }
+
+    /// Prefers CUDA for NVIDIA cards, and uses Vulkan if that does not work or for other cards.
+    async fn ensure_card_is_used(work_dir: &Path, binary: &Path) -> Result<()> {
+        let bin_dir = work_dir.join("bin");
+        let has_nvidia = HardwareBackend::detect() == HardwareBackend::Cuda;
+        let vulkan = std::fs::read_to_string(bin_dir.join(Self::VULKAN_FILE)).ok();
+        if has_nvidia && vulkan.as_deref() == Some(Self::NO_NVIDIA) {
+            info!("There is an NVIDIA card now, so the faster CUDA build is installed.");
+            Self::try_download_prebuilt(work_dir, binary, Self::release_urls(HardwareBackend::Cuda)).await?;
+        } else if vulkan.is_some() || Self::device(binary).is_some() {
+            return Ok(());
+        }
+        if has_nvidia {
+            match Self::ensure_cuda_runtime(work_dir, binary).await {
+                Ok(()) if Self::device(binary).is_some() => return Ok(()),
+                Ok(()) => {}
+                Err(e) => warn!("CUDA does not work, so Vulkan is used: {:#}", e),
+            }
+        }
+        // Remembered, so that this is only tried once
+        let urls = Self::release_urls(HardwareBackend::Vulkan);
+        if !urls.is_empty() {
+            Self::try_download_prebuilt(work_dir, binary, urls).await?;
+            let reason = if has_nvidia { "CUDA failed" } else { Self::NO_NVIDIA };
+            std::fs::write(bin_dir.join(Self::VULKAN_FILE), reason)?;
+        }
+        Ok(())
+    }
+
+    /// The graphics card that llama.cpp uses, or nothing if models run on the CPU.
+    pub fn device(binary: &Path) -> Option<String> {
+        let output = Command::new(binary).arg("--list-devices").output().ok()?;
+        Self::parse_device(&String::from_utf8_lossy(&output.stdout))
+            .or_else(|| Self::parse_device(&String::from_utf8_lossy(&output.stderr)))
+    }
+
+    /// From lines like "  Vulkan0: NVIDIA GeForce RTX 3090 (24822 MiB, 24130 MiB free)"
+    pub fn parse_device(text: &str) -> Option<String> {
+        text.lines().skip_while(|line| !line.starts_with("Available devices")).skip(1).find_map(|line| {
+            let (id, card) = line.trim().split_once(": ")?;
+            let backend = id.trim_end_matches(|c: char| c.is_ascii_digit());
+            let name = card.rsplit_once(" (").map_or(card, |(name, _)| name);
+            (!matches!(backend, "CPU" | "BLAS" | "RPC")).then(|| format!("{name} ({backend})"))
+        })
     }
 
     /// The CUDA builds of llama.cpp need libraries that only come with the CUDA toolkit. Without
@@ -37,7 +88,7 @@ impl LlamaInstaller {
         let Ok(url) = std::fs::read_to_string(bin_dir.join(Self::CUDA_RUNTIME_FILE)) else {
             return Ok(());
         };
-        if Self::finds_cuda_card(binary) {
+        if Self::device(binary).is_some() {
             return Ok(());
         }
 
@@ -56,18 +107,21 @@ impl LlamaInstaller {
         let _ = std::fs::remove_dir_all(&unpacked);
         result?;
 
-        if !Self::finds_cuda_card(binary) {
-            return Err(anyhow!("llama.cpp does not find it. Updating the NVIDIA driver may help"));
+        if Self::device(binary).is_none() {
+            return Err(anyhow!("llama.cpp does not find the card. Updating the NVIDIA driver may help"));
         }
         info!("The NVIDIA card is ready.");
         Ok(())
     }
 
-    fn finds_cuda_card(binary: &Path) -> bool {
-        Command::new(binary)
-            .arg("--list-devices")
-            .output()
-            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("CUDA0") || String::from_utf8_lossy(&out.stderr).contains("CUDA0"))
+    /// They need much space and are only used by the CUDA build.
+    fn remove_cuda_files(bin_dir: &Path) {
+        for entry in std::fs::read_dir(bin_dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if ["ggml-cuda", "cublas", "cudart"].iter().any(|part| name.contains(part)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Moves all files in `from` and its subfolders directly into `to`.
@@ -211,7 +265,7 @@ impl LlamaInstaller {
         }
 
         // 4. Try downloading pre-built binary
-        match Self::try_download_prebuilt(work_dir, &target_binary).await {
+        match Self::try_download_prebuilt(work_dir, &target_binary, Self::release_urls(HardwareBackend::detect())).await {
             Ok(binary_path) => {
                 info!(
                     "Successfully installed pre-built llama-server at: {}",
@@ -273,7 +327,8 @@ impl LlamaInstaller {
         None
     }
 
-    fn get_release_download_urls() -> Vec<String> {
+    /// The builds to try, best first.
+    fn release_urls(hw: HardwareBackend) -> Vec<String> {
         if let Ok(custom_url) = std::env::var("YUME_LLAMA_DOWNLOAD_URL") {
             if !custom_url.trim().is_empty() {
                 return vec![custom_url.trim().to_string()];
@@ -289,7 +344,6 @@ impl LlamaInstaller {
         {
             #[cfg(target_arch = "x86_64")]
             {
-                let hw = HardwareBackend::detect();
                 if hw == HardwareBackend::Cuda {
                     // CUDA 13 needs a recent driver; the CPU build is the fallback
                     if Self::driver_supports_cuda_13() {
@@ -303,6 +357,12 @@ impl LlamaInstaller {
                         tag, tag
                     ));
                 }
+                if matches!(hw, HardwareBackend::Cuda | HardwareBackend::Vulkan) {
+                    urls.push(format!(
+                        "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-ubuntu-vulkan-x64.tar.gz",
+                        tag, tag
+                    ));
+                }
                 urls.push(format!(
                     "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-ubuntu-x64.tar.gz",
                     tag, tag
@@ -310,6 +370,12 @@ impl LlamaInstaller {
             }
             #[cfg(target_arch = "aarch64")]
             {
+                if matches!(hw, HardwareBackend::Cuda | HardwareBackend::Vulkan) {
+                    urls.push(format!(
+                        "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-ubuntu-vulkan-arm64.tar.gz",
+                        tag, tag
+                    ));
+                }
                 urls.push(format!(
                     "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-ubuntu-arm64.tar.gz",
                     tag, tag
@@ -339,7 +405,6 @@ impl LlamaInstaller {
         {
             #[cfg(target_arch = "x86_64")]
             {
-                let hw = HardwareBackend::detect();
                 if hw == HardwareBackend::Cuda {
                     if Self::driver_supports_cuda_13() {
                         urls.push(format!(
@@ -349,6 +414,12 @@ impl LlamaInstaller {
                     }
                     urls.push(format!(
                         "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-win-cuda-12.4-x64.zip",
+                        tag, tag
+                    ));
+                }
+                if matches!(hw, HardwareBackend::Cuda | HardwareBackend::Vulkan) {
+                    urls.push(format!(
+                        "https://github.com/ggml-org/llama.cpp/releases/download/{}/llama-{}-bin-win-vulkan-x64.zip",
                         tag, tag
                     ));
                 }
@@ -362,8 +433,7 @@ impl LlamaInstaller {
         urls
     }
 
-    async fn try_download_prebuilt(work_dir: &Path, target_binary: &Path) -> Result<PathBuf> {
-        let urls = Self::get_release_download_urls();
+    async fn try_download_prebuilt(work_dir: &Path, target_binary: &Path, urls: Vec<String>) -> Result<PathBuf> {
         if urls.is_empty() {
             return Err(anyhow!("No pre-built binary URLs available for this OS / architecture"));
         }
@@ -376,6 +446,7 @@ impl LlamaInstaller {
         let mut last_err = None;
         let mut chosen_archive = bin_dir.join("llama_release.tar.gz");
         let mut cuda_runtime = None;
+        let mut chosen_url = String::new();
 
         for url in urls {
             let is_tar = url.ends_with(".tar.gz") || url.ends_with(".tgz");
@@ -391,6 +462,7 @@ impl LlamaInstaller {
                     info!("Successfully downloaded archive from {}", url);
                     download_ok = true;
                     cuda_runtime = Self::cuda_runtime_url(&url);
+                    chosen_url = url;
                     break;
                 }
                 Err(e) => {
@@ -405,6 +477,11 @@ impl LlamaInstaller {
             return Err(last_err.unwrap_or_else(|| anyhow!("Failed to download any pre-built binary candidate")));
         }
 
+        crate::downloader::set_step(Some("Unpacking llama.cpp"));
+        let is_vulkan = chosen_url.contains("-vulkan-");
+        if cuda_runtime.is_none() {
+            Self::remove_cuda_files(&bin_dir);
+        }
         info!(
             "Extracting {} into {}...",
             chosen_archive.display(),
@@ -423,6 +500,12 @@ impl LlamaInstaller {
             None => {
                 let _ = std::fs::remove_file(&runtime_file);
             }
+        }
+        let vulkan_file = bin_dir.join(Self::VULKAN_FILE);
+        if is_vulkan {
+            std::fs::write(&vulkan_file, Self::NO_NVIDIA)?;
+        } else {
+            let _ = std::fs::remove_file(&vulkan_file);
         }
 
         #[cfg(windows)]
@@ -448,6 +531,8 @@ impl LlamaInstaller {
                                 let src = sub_entry.path();
                                 if let Some(fname) = src.file_name() {
                                     let dest = bin_dir.join(fname);
+                                    // Another model may still use the old file
+                                    let _ = std::fs::remove_file(&dest);
                                     let _ = std::fs::copy(&src, &dest);
                                 }
                             }
@@ -593,7 +678,11 @@ impl LlamaInstaller {
             );
         }
 
-        let hw = HardwareBackend::detect();
+        let hw = match HardwareBackend::detect() {
+            // Needs tools that few people have installed
+            HardwareBackend::Vulkan if Self::find_in_path("glslc").is_none() => HardwareBackend::Cpu,
+            hw => hw,
+        };
 
         // 2. Try CMake build first (modern standard for llama.cpp)
         let cmake_built = Self::try_cmake_build(&source_dir, &hw);
