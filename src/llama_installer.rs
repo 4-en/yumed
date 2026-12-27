@@ -65,9 +65,7 @@ impl LlamaInstaller {
 
     /// The graphics card that llama.cpp uses, or nothing if models run on the CPU.
     pub fn device(binary: &Path) -> Option<String> {
-        let output = Command::new(binary).arg("--list-devices").output().ok()?;
-        Self::parse_device(&String::from_utf8_lossy(&output.stdout))
-            .or_else(|| Self::parse_device(&String::from_utf8_lossy(&output.stderr)))
+        Self::parse_device(&crate::own_programs::run(binary, "--list-devices").ok()?)
     }
 
     /// From lines like "  Vulkan0: NVIDIA GeForce RTX 3090 (24822 MiB, 24130 MiB free)"

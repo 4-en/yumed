@@ -68,12 +68,24 @@ The first start downloads [llama.cpp](https://github.com/ggml-org/llama.cpp) and
 | `yumed --resume` | End a pause early |
 | `yumed --disconnect <node-id>` | Remove a node |
 | `yumed --local-url <url>` | Use a running OpenAI-compatible server, such as Ollama, instead of llama.cpp |
+| `yumed --llama-server <program>` | Use your own llama.cpp, see below |
 | `yumed --autostart on` | Start in the background with this computer, or `off` to stop doing that |
 | `yumed --help` | Show all options |
 
 Graphics cards are used automatically. For NVIDIA you only need the driver: the CUDA libraries (about 400 MB) are downloaded if they are missing. If CUDA does not work, and for other cards such as AMD and Intel, `yumed` uses Vulkan, which also needs a working driver. Without one, models run on the CPU. The node page shows what is used.
 
 Suggested models that can see photos need a second file for that, which is downloaded with them. For your own files, add it as `path:/model.gguf;vision=path:/mmproj.gguf`.
+
+### Your own llama.cpp
+
+If the llama.cpp that `yumed` downloads does not run on your computer, or you have a better build, for example for ROCm:
+
+```bash
+yumed --llama-server /path/to/llama-server        # or just llama-server, if it is in your PATH
+yumed --llama-args "--ctx-size 8192 --gpu-layers 0"   # optional
+```
+
+This applies to all chat models on this computer. Your program is used where it is, so a new build is used the next time a model is loaded. `yumed` never changes it and does not replace it if it fails. `--llama-server default` and `--llama-args ""` undo this. `--sd-server` does the same for images and videos.
 
 ### Memory
 

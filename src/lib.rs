@@ -12,6 +12,7 @@ pub mod llama_manager;
 pub mod local_server;
 pub mod models;
 pub mod node_manager;
+pub mod own_programs;
 pub mod relay_client;
 pub mod sd_installer;
 pub mod sd_manager;

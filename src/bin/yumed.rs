@@ -8,10 +8,12 @@ use tracing_subscriber::FmtSubscriber;
 
 use yume_engine::autostart::Autostart;
 use yume_engine::engine::describe_minutes;
+use yume_engine::llama_installer::LlamaInstaller;
 use yume_engine::local_server::{
     self, ConnectPayload, LocalDaemonClient, DEFAULT_LOCAL_PORT,
 };
 use yume_engine::node_manager::{NodeManager, RETRY_DELAY};
+use yume_engine::own_programs;
 use yume_engine::storage::StorageOptions;
 use yume_engine::update::{self, Updater};
 
@@ -114,6 +116,18 @@ struct Args {
     #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
     auto_update: Option<bool>,
 
+    /// Use your own llama-server for all chat models, or "default" for the one that yumed downloads
+    #[arg(long, value_name = "PROGRAM")]
+    llama_server: Option<PathBuf>,
+
+    /// More options for llama-server, separated by spaces, e.g. "--ctx-size 8192 --gpu-layers 0". Empty for none
+    #[arg(long, value_name = "OPTIONS", allow_hyphen_values = true)]
+    llama_args: Option<String>,
+
+    /// Use your own sd-server for images and videos, or "default" for the one that yumed downloads
+    #[arg(long, value_name = "PROGRAM")]
+    sd_server: Option<PathBuf>,
+
     /// Used by the install script after it has put the program into its place
     #[arg(long, hide = true)]
     installed: bool,
@@ -210,18 +224,65 @@ fn ask_autostart(work_dir: &std::path::Path) -> bool {
     yes
 }
 
+async fn stop_and_wait(client: &LocalDaemonClient) -> anyhow::Result<()> {
+    client.stop_daemon().await?;
+    for _ in 0..60 {
+        if !client.is_running().await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    Ok(())
+}
+
+/// Checks and saves the owner's own programs. Nothing is saved if one of them does not work.
+fn choose_programs(args: &Args, work_dir: &std::path::Path) -> anyhow::Result<()> {
+    let choose = |given: &std::path::Path| -> anyhow::Result<Option<PathBuf>> {
+        if given == std::path::Path::new("default") {
+            return Ok(None);
+        }
+        let program = own_programs::find(given)?;
+        own_programs::check(&program)?;
+        Ok(Some(program))
+    };
+    let path = work_dir.join("config.json");
+    let mut config = NodeManager::load_config_file(&path);
+    if let Some(given) = &args.llama_server {
+        config.llama_server = choose(given)?;
+        match &config.llama_server {
+            None => println!("✓ Chat models use the llama-server of yumed."),
+            Some(program) => {
+                println!("✓ Chat models use {}.", program.display());
+                println!("  Runs on: {}", LlamaInstaller::device(program).as_deref().unwrap_or("the processor"));
+                let build = LlamaInstaller::get_binary_build_number(program);
+                if build.is_none_or(|build| build < LlamaInstaller::MIN_SUPPORTED_BUILD) {
+                    let build = build.map_or("unknown".to_string(), |build| build.to_string());
+                    let wanted = LlamaInstaller::MIN_SUPPORTED_BUILD;
+                    println!("  Its build is {build}. Some suggested models need {wanted} or newer.");
+                }
+            }
+        }
+    }
+    if let Some(text) = &args.llama_args {
+        config.llama_args = own_programs::parse_args(text)?;
+        println!("✓ More options for llama-server: {}", if config.llama_args.is_empty() { "none" } else { text });
+    }
+    if let Some(given) = &args.sd_server {
+        config.sd_server = choose(given)?;
+        match &config.sd_server {
+            None => println!("✓ Images and videos use the sd-server of yumed."),
+            Some(program) => println!("✓ Images and videos use {}.", program.display()),
+        }
+    }
+    NodeManager::save_config_file(&path, &config)
+}
+
 /// Turns on updates, unless the user decided otherwise, and replaces a yumed that is still running.
 async fn after_install(
     args: &Args, work_dir: &std::path::Path, autostart: &Autostart, client: &LocalDaemonClient, was_running: bool,
 ) -> anyhow::Result<()> {
     if was_running {
-        client.stop_daemon().await?;
-        for _ in 0..60 {
-            if !client.is_running().await {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
+        stop_and_wait(client).await?;
     }
     // Only now, since an older version would remove what it does not know
     let path = work_dir.join("config.json");
@@ -332,6 +393,21 @@ async fn main() -> anyhow::Result<()> {
         config.auto_update = Some(on);
         NodeManager::save_config_file(&path, &config)?;
         println!("✓ yumed {} new versions by itself.", if on { "now installs" } else { "no longer installs" });
+        return Ok(());
+    }
+
+    if args.llama_server.is_some() || args.llama_args.is_some() || args.sd_server.is_some() {
+        if let Err(e) = choose_programs(&args, &work_dir) {
+            eprintln!("Error: {e:#}");
+            std::process::exit(1);
+        }
+        if running && autostart.is_enabled() {
+            stop_and_wait(&http_client).await?;
+            start_in_background(&autostart, &http_client).await?;
+            println!("✓ yumed was started again to use this.");
+        } else if running {
+            println!("Restart yumed to use this.");
+        }
         return Ok(());
     }
 

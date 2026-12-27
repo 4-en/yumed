@@ -13,6 +13,7 @@ use crate::relay_client::{seconds_since_request, RelayClient, Worker};
 use crate::sd_installer;
 use crate::sd_manager::{self, SdManager};
 use crate::storage::{self, Storage, StorageOptions};
+use crate::own_programs;
 use crate::update::{self, Updater};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,11 @@ fn is_valid_node_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+async fn use_own_program(path: PathBuf) -> Result<PathBuf> {
+    info!("Using your own program: {}", path.display());
+    tokio::task::spawn_blocking(move || own_programs::check(&path).map(|()| path)).await?
 }
 
 fn default_true() -> bool {
@@ -48,6 +54,14 @@ pub struct DaemonConfig {
     /// Not set if yumed was not installed with the script, for example while developing it. Then it stays off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
+    /// The owner's own programs, used instead of the downloaded ones
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_server: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sd_server: Option<PathBuf>,
+    /// Added to the options of llama-server for all models
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub llama_args: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -500,11 +514,15 @@ impl NodeManager {
         model_source: Option<&str>,
         crash_tx: tokio::sync::mpsc::Sender<String>,
     ) -> Result<Engine> {
+        let own = Self::load_config_file(&self.config_path());
         let (mut bin_path, mut model_path, mut vision_path) = (None, None, None);
         if !self.mock_mode && self.local_api_url.is_none() {
-            let binary = LlamaInstaller::ensure_installed(&self.work_dir)
-                .await
-                .map_err(|e| anyhow!("Could not install llama.cpp: {}", e))?;
+            let binary = match own.llama_server {
+                Some(path) => use_own_program(path).await?,
+                None => LlamaInstaller::ensure_installed(&self.work_dir)
+                    .await
+                    .map_err(|e| anyhow!("Could not install llama.cpp: {}", e))?,
+            };
             let program = binary.clone();
             let device = tokio::task::spawn_blocking(move || LlamaInstaller::device(&program)).await?;
             info!("Chat models run on {}.", device.as_deref().unwrap_or("the processor, because no usable graphics card was found"));
@@ -537,6 +555,8 @@ impl NodeManager {
             *manager.model_args.lock().await = model.args;
             manager.checks_before_tools.store(model.checks_before_search, Ordering::SeqCst);
         }
+        // Last, so that they win
+        manager.model_args.lock().await.extend(own.llama_args);
         Ok(Engine::Text(manager))
     }
 
@@ -555,9 +575,12 @@ impl NodeManager {
         }
         let (mut bin_path, mut files) = Default::default();
         if !self.mock_mode {
-            bin_path = sd_installer::ensure_installed(&self.work_dir)
-                .await
-                .map_err(|e| anyhow!("Could not install stable-diffusion.cpp: {:#}", e))?;
+            bin_path = match Self::load_config_file(&self.config_path()).sd_server {
+                Some(path) => use_own_program(path).await?,
+                None => sd_installer::ensure_installed(&self.work_dir)
+                    .await
+                    .map_err(|e| anyhow!("Could not install stable-diffusion.cpp: {:#}", e))?,
+            };
             files = image_models::download(&spec.files, &self.work_dir, &self.downloader).await?;
         }
         let dir = sd_manager::node_dir(node_dir);

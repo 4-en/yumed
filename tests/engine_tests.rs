@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use yume_engine::hardware::HardwareBackend;
 use yume_engine::llama_manager::{LlamaManager, ReplyPart};
 use yume_engine::local_server::{self, ConnectPayload, LocalDaemonClient};
-use yume_engine::node_manager::NodeManager;
+use yume_engine::node_manager::{DaemonConfig, NodeManager};
 use yume_engine::tools::{definitions, ImageCall, ToolUse, MAX_USES};
 
 #[test]
@@ -1524,4 +1524,50 @@ async fn test_models_are_paused_while_a_chosen_program_runs() {
     manager.set_auto_pause(AutoPause::default()).unwrap();
     wait_until(false).await;
     process.kill().await.unwrap();
+}
+
+#[cfg(unix)] // The fake llama-server is a shell script
+#[tokio::test]
+async fn test_uses_own_llama_server_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    use yume_engine::own_programs;
+    let dir = tempfile::tempdir().unwrap();
+    let (own, model) = (dir.path().join("my-llama"), dir.path().join("model.gguf"));
+    let script = |version: &str| {
+        let text = format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ {version}; }}\n[ \"$1\" = --list-devices ] && exit 0\necho \"$@\" > '{}/args'\nexit 1\n", dir.path().display());
+        std::fs::write(&own, text).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script("exit 0");
+    std::fs::write(&model, "model").unwrap();
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let config = DaemonConfig {
+        llama_server: Some(own_programs::find(&own).unwrap()),
+        llama_args: own_programs::parse_args("--gpu-layers 0  --ctx-size 512").unwrap(),
+        ..Default::default()
+    };
+    NodeManager::save_config_file(&work_dir.join("config.json"), &config).unwrap();
+    let manager = NodeManager::new(work_dir.clone(), false, None);
+    let source = format!("path:{}", model.display());
+    let connect = || manager.connect_node(
+        "own".into(), "t".into(), "ws://127.0.0.1:9999".into(), Some(source.clone()), None, Some("llm".into()),
+    );
+    assert!(connect().await.is_err(), "it exits at once");
+    let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+    // After the default size, so that the owner's one wins
+    assert!(args.find("--ctx-size 512").unwrap() > args.find("--ctx-size 32768").unwrap(), "{args}");
+    assert!(args.contains("--gpu-layers 0"));
+    assert!(!work_dir.join("bin").exists(), "nothing is copied or downloaded");
+
+    // Reported, and not replaced by a download
+    script("echo missing library; exit 1");
+    assert!(connect().await.unwrap_err().to_string().contains("missing library"));
+    std::fs::remove_file(&own).unwrap();
+    assert!(connect().await.unwrap_err().to_string().contains("no program"));
+    assert!(!work_dir.join("bin").exists());
+
+    assert!(own_programs::parse_args("--host=0.0.0.0").is_err());
+    assert!(own_programs::parse_args("-m other.gguf").is_err());
+    assert!(own_programs::parse_args("").unwrap().is_empty());
 }
