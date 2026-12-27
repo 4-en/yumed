@@ -1,7 +1,7 @@
 use crate::activity::{self, AutoPause, Watcher};
 use crate::autostart::Autostart;
 use crate::downloader::{set_step, ClearStep, Downloader};
-use crate::engine::{self, describe_minutes, Engine, Memory, Pause, Settings};
+use crate::engine::{Place, self, describe_minutes, Engine, Memory, Pause, Settings};
 use crate::image_models;
 use crate::e2ee::{parse_pairing_secret, unix_now, write_private_file, NodeIdentity};
 use crate::hardware::System;
@@ -15,7 +15,7 @@ use crate::sd_manager::{self, SdManager};
 use crate::storage::{self, Storage, StorageOptions};
 use crate::own_programs;
 use crate::update::{self, Updater};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -73,6 +73,24 @@ pub struct UpdateInfo {
     pub auto: bool,
     /// Why the last attempt failed
     pub error: Option<String>,
+    /// The version that is being installed right now
+    #[serde(default)]
+    pub installing: Option<String>,
+    /// Whether cargo compiles new versions here, which takes minutes
+    #[serde(default)]
+    pub uses_cargo: bool,
+}
+
+/// Held while an update is installed
+pub struct Installing {
+    pub version: String,
+    current: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl Drop for Installing {
+    fn drop(&mut self) {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 #[derive(Default)]
@@ -139,6 +157,7 @@ pub struct NodeManager {
     /// Asks the main program to start again, as the version that was just installed
     pub restart: tokio::sync::Notify,
     update: Mutex<UpdateState>,
+    installing: Arc<std::sync::Mutex<Option<String>>>,
     pub autostart: Option<Autostart>,
     pub updater: Option<Updater>,
 }
@@ -172,6 +191,7 @@ impl NodeManager {
             shutdown: tokio::sync::Notify::new(),
             restart: tokio::sync::Notify::new(),
             update: Default::default(),
+            installing: Default::default(),
             autostart: None,
             updater: None,
         }
@@ -295,28 +315,83 @@ impl NodeManager {
             latest: state.latest.clone(),
             auto: self.auto_update(),
             error: state.error.clone(),
+            installing: self.installing.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            uses_cargo: self.updater.as_ref().is_some_and(Updater::uses_cargo),
         }
     }
 
-    /// Installs the newest version and starts it a moment later, which ends replies that are being written.
-    /// Returns nothing if there is no newer one.
-    pub async fn install_update(&self) -> Result<Option<String>> {
+    /// The first step of an update. Nothing if there is no newer version.
+    pub async fn begin_update(&self) -> Result<Option<Installing>> {
         let info = self.check_update(Duration::ZERO).await;
         let Some(version) = info.latest else {
             return info.error.map_or(Ok(None), |e| Err(anyhow!(e)));
         };
         // Downloads would start again, and the programs of other nodes could be left running
-        let _changing = self.changing_nodes.try_lock().map_err(|_| anyhow!("A node is being started. Try again when that is done"))?;
-        let mut state = self.update.lock().await;
-        info!("Installing yumed {}...", version);
-        if let Err(e) = self.updater()?.install(&version).await {
-            state.error = Some(format!("{e:#}"));
-            return Err(e);
+        drop(self.changing_nodes.try_lock().map_err(|_| anyhow!("A node is being started. Try again when that is done"))?);
+        {
+            let mut current = self.installing.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(version) = current.as_ref() {
+                bail!("yumed {version} is already being installed");
+            }
+            *current = Some(version.clone());
         }
-        // Not twice, if it was asked for twice
-        state.latest = None;
-        self.restart.notify_one();
+        let installing = Installing { version, current: Arc::clone(&self.installing) };
+        self.update.lock().await.error = None;
+        Ok(Some(installing))
+    }
+
+    /// Installs the new version and starts it a moment later, which ends replies that are being written. An
+    /// automatic one does not get in the way: false if it was given up for that.
+    pub async fn finish_update(&self, installing: Installing, is_automatic: bool) -> Result<bool> {
+        info!("Installing yumed {}...", installing.version);
+        let work = async {
+            let updater = self.updater()?;
+            let ready = tokio::select! {
+                ready = updater.prepare(&installing.version) => ready?,
+                // The owner needs the computer for something else
+                _ = self.until_paused(), if is_automatic => return Ok(false),
+            };
+            // Someone could have come back while it was compiled
+            while is_automatic && !self.is_quiet() {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            let _changing = self.changing_nodes.lock().await;
+            updater.apply(ready).await?;
+            Ok(true)
+        };
+        let result = work.await;
+        let mut state = self.update.lock().await;
+        match &result {
+            Ok(true) => {
+                // Not twice, if it was asked for twice
+                state.latest = None;
+                self.restart.notify_one();
+            }
+            Ok(false) => {
+                info!("The update was stopped for now, because the models are paused.");
+                self.updater.as_ref().inspect(|updater| updater.clean());
+            }
+            Err(e) => state.error = Some(format!("{e:#}")),
+        }
+        result
+    }
+
+    /// Returns nothing if there is no newer version.
+    pub async fn install_update(&self) -> Result<Option<String>> {
+        let Some(installing) = self.begin_update().await? else { return Ok(None) };
+        let version = installing.version.clone();
+        self.finish_update(installing, false).await?;
         Ok(Some(version))
+    }
+
+    async fn until_paused(&self) {
+        while self.paused().is_none() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    fn is_quiet(&self) -> bool {
+        seconds_since_request() >= UPDATE_QUIET_SECONDS && !self.memory.is_in_use() && !self.is_busy()
     }
 
     /// Installs updates when nobody uses this computer's nodes, if that is wanted. Never returns.
@@ -328,11 +403,17 @@ impl NodeManager {
             if !self.auto_update() || self.check_update(UPDATE_CHECK).await.latest.is_none() {
                 continue;
             }
-            let is_quiet = seconds_since_request() >= UPDATE_QUIET_SECONDS && !self.memory.is_in_use() && !self.is_busy();
-            if !is_quiet {
+            // Compiling needs the whole processor
+            let is_in_the_way = self.paused().is_some() && self.updater.as_ref().is_some_and(Updater::uses_cargo);
+            if !self.is_quiet() || is_in_the_way {
                 continue;
             }
-            if let Err(e) = self.install_update().await {
+            let result = match self.begin_update().await {
+                Ok(Some(installing)) => self.finish_update(installing, true).await,
+                Ok(None) => continue,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
                 warn!("The update failed: {e:#}");
                 wait = UPDATE_CHECK;
             }
@@ -1205,6 +1286,14 @@ impl NodeManager {
                 "Node '{}' was not found in active nodes or configuration.",
                 node_id
             ))
+        }
+    }
+
+    /// The model of a chat node that runs here, and its place in the memory
+    pub async fn chat_model(&self, node_id: &str) -> Option<(Arc<LlamaManager>, Place)> {
+        match &self.active_nodes.lock().await.get(node_id)?.worker {
+            Worker::Model { engine: Engine::Text(manager), place } => Some((Arc::clone(manager), place.clone())),
+            _ => None,
         }
     }
 

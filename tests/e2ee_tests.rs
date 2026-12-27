@@ -42,7 +42,7 @@ fn matches_shared_vectors() {
     let sealed = [
         reply.text("c", parts[0]["text"].as_str().unwrap()).unwrap(),
         reply.text("c", parts[1]["text"].as_str().unwrap()).unwrap(),
-        reply.error("c", parts[2]["error"].as_str().unwrap()).unwrap(),
+        reply.error("c", parts[2]["error"].as_str().unwrap(), None).unwrap(),
         reply.done("c").unwrap(),
     ];
     for (i, chunk) in sealed.iter().enumerate() {
@@ -199,4 +199,24 @@ async fn node_talks_to_the_relay_only_encrypted() {
     let nodes = manager.get_configured_nodes().await;
     assert_eq!(nodes[0].pairing_secret.as_deref(), v["pairing_secret"].as_str());
     manager.stop_all().await;
+}
+
+/// The other side of the encryption, which yumed needs for other programs.
+#[test]
+fn yumed_can_also_ask_nodes() {
+    let node = NodeIdentity::from_private_key(&[9; 32], "node-1").unwrap();
+    let ask = |id: &str| seal_request(id, &node.public_key(), json!({ "messages": [], "completion": { "x": "ü" } }), 1000).unwrap();
+    let (envelope, mut opener) = ask("node-1");
+    assert_eq!(decode(&envelope.ct).unwrap().len() % 1024, 16); // padded, plus the tag
+    let (body, mut reply) = node.open_request(&envelope, 1000).unwrap();
+    assert_eq!(body.completion, Some(json!({ "x": "ü" })));
+    let parts = [reply.chunks("c", &[json!(1), json!(2)]).unwrap(), reply.error("c", "no", Some(400)).unwrap(), reply.done("c").unwrap()];
+    assert_eq!(opener.open(&parts[0]).unwrap(), json!({ "chunks": [1, 2] }));
+    // Skipping a part is noticed
+    assert!(opener.open(&parts[2]).is_err());
+    assert_eq!(opener.open(&parts[1]).unwrap(), json!({ "error": "no", "status": 400 }));
+    assert_eq!(opener.open(&parts[2]).unwrap(), json!({ "done": true }));
+    // For this node only, and only once
+    assert!(node.open_request(&envelope, 1000).is_err());
+    assert!(node.open_request(&ask("node-2").0, 1000).is_err());
 }

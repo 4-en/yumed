@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
+use yume_engine::access::Access;
 use yume_engine::autostart::Autostart;
 use yume_engine::engine::describe_minutes;
 use yume_engine::llama_installer::LlamaInstaller;
@@ -128,6 +129,14 @@ struct Args {
     #[arg(long, value_name = "PROGRAM")]
     sd_server: Option<PathBuf>,
 
+    /// Let other programs on this computer use your nodes, with the command from the web app, or "off" to end that
+    #[arg(long = "use", value_name = "ACCESS")]
+    use_access: Option<String>,
+
+    /// Show the address, key and models for other programs
+    #[arg(long, conflicts_with = "use_access")]
+    api: bool,
+
     /// Used by the install script after it has put the program into its place
     #[arg(long, hide = true)]
     installed: bool,
@@ -232,6 +241,28 @@ async fn stop_and_wait(client: &LocalDaemonClient) -> anyhow::Result<()> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
+    Ok(())
+}
+
+/// For the list of nodes that other programs may use
+const LIST_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What to enter in other programs
+/// `here`: the nodes that run in this yumed
+async fn show_api(access: &Access, work_dir: &std::path::Path, port: u16, here: &[String]) -> anyhow::Result<()> {
+    println!("Other programs can use your nodes with an OpenAI-compatible API:");
+    println!("  Address (base URL): http://localhost:{port}/v1");
+    println!("  API key:            {}", access.local_key);
+    let nodes = access.nodes(&reqwest::Client::new(), work_dir, LIST_PATIENCE).await?;
+    if nodes.is_empty() {
+        println!("  Models:             none yet. Allow other programs on the page of a node in the web app.");
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        let label = if i == 0 { "Models:" } else { "" };
+        let note = if here.contains(&node.id) { Some("on this computer, used without the relay") } else { node.problem() };
+        println!("  {label:<19} {}{}", node.model, note.map(|n| format!("  ({n})")).unwrap_or_default());
+    }
+    println!("The key only works on this computer. Requests are encrypted before they leave it.");
     Ok(())
 }
 
@@ -415,11 +446,12 @@ async fn main() -> anyhow::Result<()> {
         let updated = if running {
             http_client.update().await
         } else {
-            let updater = Updater::new(autostart.exe.clone());
+            let updater = Updater::new(autostart.exe.clone(), &work_dir);
             async {
                 let latest = updater.check().await?;
                 if let Some(version) = &latest {
-                    println!("Installing yumed {version}...");
+                    let note = if updater.uses_cargo() { " cargo compiles it, which can take several minutes." } else { "" };
+                    println!("Installing yumed {version}...{note}");
                     updater.install(version).await?;
                 }
                 Ok(latest)
@@ -471,6 +503,52 @@ async fn main() -> anyhow::Result<()> {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             }
+        }
+        return Ok(());
+    }
+
+    let here = match running && (args.api || args.use_access.is_some()) {
+        true => http_client.get_health().await?.active_nodes,
+        false => Vec::new(),
+    };
+    if let Some(text) = &args.use_access {
+        if text == "off" {
+            let was_on = Access::remove(&work_dir)?;
+            println!("{}", if was_on { "✓ Other programs can no longer use your nodes." } else { "This was not set up." });
+            println!("Also remove this computer in the web app, under Nodes, Other programs.");
+            return Ok(());
+        }
+        let access = Access::from_command(text, &work_dir)?;
+        // Before it replaces one that works
+        access.nodes(&reqwest::Client::new(), &work_dir, LIST_PATIENCE).await?;
+        access.save(&work_dir)?;
+        println!("✓ This computer is connected.");
+        show_api(&access, &work_dir, args.port, &here).await?;
+        if running {
+            let version = http_client.get_health().await?.version;
+            if version != update::CURRENT {
+                println!("Restart yumed to use this: version {version} is still running.");
+            }
+            return Ok(());
+        }
+        let is_background = autostart.is_enabled() || (ask_autostart(&work_dir) && autostart.enable().is_ok());
+        if is_background {
+            start_in_background(&autostart, &http_client).await?;
+            println!("✓ yumed is running in the background.");
+        } else {
+            println!("yumed has to be running for this. Start it with: yumed");
+        }
+        return Ok(());
+    }
+
+    if args.api {
+        let Some(access) = Access::load(&work_dir)? else {
+            println!("This is not set up. Open the web app, and there Nodes, Other programs: {WEBSITE}");
+            return Ok(());
+        };
+        show_api(&access, &work_dir, args.port, &here).await?;
+        if !running {
+            println!("yumed is not running. Start it with: yumed");
         }
         return Ok(());
     }
@@ -692,7 +770,9 @@ async fn main() -> anyhow::Result<()> {
     node_manager.set_default_relay_url(Some(args.relay.clone()));
     let _ = std::fs::remove_file(update::old_exe(&autostart.exe)); // left on Windows
     let command = autostart.command();
-    node_manager.updater = Some(Updater::new(autostart.exe.clone()));
+    let updater = Updater::new(autostart.exe.clone(), &work_dir);
+    updater.clean();
+    node_manager.updater = Some(updater);
     node_manager.autostart = Some(autostart);
     let node_manager = Arc::new(node_manager);
 

@@ -1348,6 +1348,7 @@ async fn live_models_do_not_show_calls() {
                 .stream_inference(vec![json!({ "role": "user", "content": text })], tools, |part| {
                     match part {
                         ReplyPart::Text(t) => shown.lock().unwrap().push_str(&t),
+                        ReplyPart::Chunk(_) => unreachable!(),
                         ReplyPart::Tool(t) => { images.fetch_add(t.image.is_some().into(), std::sync::atomic::Ordering::SeqCst); }
                     }
                     async { Ok(()) }
@@ -1426,6 +1427,7 @@ async fn live_models_ask_for_images() {
                 .stream_inference(messages, tools, |part| {
                     match part {
                         ReplyPart::Text(t) => text.lock().unwrap().push_str(&t),
+                        ReplyPart::Chunk(_) => unreachable!(),
                         ReplyPart::Tool(t) => used.lock().unwrap().push(t),
                     }
                     async { Ok(()) }

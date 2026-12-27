@@ -1,6 +1,7 @@
 //! Replaces this program with a newer release. Releases are signed with a key that is not on GitHub, so nobody
 //! who gets access to the repository there can put a program onto the computers of all users.
 
+use crate::cargo_install::{Built, CargoInstall};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::prelude::*;
 use sha2::{Digest, Sha256};
@@ -12,6 +13,13 @@ const RELEASES: &str = match option_env!("YUMED_RELEASES") {
     Some(url) => url,
     None => "https://github.com/4-en/yumed/releases",
 };
+/// For copies that were installed with cargo
+const REPOSITORY: &str = match option_env!("YUMED_REPOSITORY") {
+    Some(url) => url,
+    None => "https://github.com/4-en/yumed",
+};
+/// In each release, with the commit it was made from
+const SOURCE_FILE: &str = "yumed-source-commit.txt";
 /// Ed25519. The private key is only on the computer that signs releases, see scripts/sign-release.sh.
 const PUBLIC_KEY: &str = match option_env!("YUMED_PUBLIC_KEY") {
     Some(key) => key,
@@ -38,7 +46,7 @@ fn archive_name() -> Result<&'static str> {
         ("linux", "aarch64") => "yumed-aarch64-unknown-linux-gnu.tar.gz",
         ("macos", "aarch64") => "yumed-aarch64-apple-darwin.tar.gz",
         ("windows", "x86_64") => "yumed-x86_64-pc-windows-msvc.zip",
-        _ => bail!("There is no download for this system. Build yumed again with cargo"),
+        _ => bail!("There is no download for this system. Install yumed with cargo instead"),
     })
 }
 
@@ -48,24 +56,37 @@ pub struct Updater {
     /// The program to replace
     pub exe: PathBuf,
     pub current: String,
+    pub repository: String,
+    /// For compiling a new version. Deleted afterwards.
+    pub build_dir: PathBuf,
+}
+
+/// A checked new version that only has to be put in place
+pub enum Ready {
+    Download { archive: Vec<u8>, version: String },
+    Built(CargoInstall, Built),
 }
 
 impl Updater {
-    pub fn new(exe: PathBuf) -> Self {
+    pub fn new(exe: PathBuf, work_dir: &Path) -> Self {
         Self {
             releases: RELEASES.to_string(),
             public_key: BASE64_STANDARD.decode(PUBLIC_KEY).unwrap_or_default(),
             exe,
             current: CURRENT.to_string(),
+            repository: REPOSITORY.to_string(),
+            build_dir: work_dir.join("update-build"),
         }
     }
 
-    /// Fails if another program takes care of updates.
-    fn check_location(&self) -> Result<()> {
-        if self.exe.parent().is_some_and(|dir| dir.ends_with(".cargo/bin")) {
-            bail!("yumed was installed with cargo. Update it with: cargo install --locked --git https://github.com/4-en/yumed");
-        }
-        Ok(())
+    /// Removes what an update left that was cut off.
+    pub fn clean(&self) {
+        let _ = std::fs::remove_dir_all(&self.build_dir);
+    }
+
+    /// Whether cargo has to compile new versions, which takes minutes
+    pub fn uses_cargo(&self) -> bool {
+        CargoInstall::find(&self.exe).is_some()
     }
 
     fn client(redirects: reqwest::redirect::Policy) -> Result<reqwest::Client> {
@@ -101,26 +122,47 @@ impl Updater {
         Ok(data)
     }
 
-    /// Downloads a version, checks it, and puts it in the place of this program, which has to be started again.
+    /// Puts a version in the place of this program, which has to be started again.
     pub async fn install(&self, version: &str) -> Result<()> {
-        self.check_location()?;
+        self.apply(self.prepare(version).await?).await
+    }
+
+    /// Downloads a version and checks it, or compiles it if this one was installed with cargo.
+    pub async fn prepare(&self, version: &str) -> Result<Ready> {
         // Otherwise an old release with a known problem could be passed off as new
         if parse_version(version) <= parse_version(&self.current) {
             bail!("yumed {version} is not newer");
         }
-        let name = archive_name()?;
+        let cargo = CargoInstall::find(&self.exe);
+        let name = if cargo.is_some() { SOURCE_FILE } else { archive_name()? };
         let sums = self.download(version, "SHA256SUMS").await?;
         let signature = self.download(version, "SHA256SUMS.sig").await
             .with_context(|| format!("The signature of yumed {version} is missing"))?;
         self.verify(version, &sums, &signature)?;
-        let archive = self.download(version, name).await?;
+        let archive = self.download(version, name).await
+            .with_context(|| format!("The download of yumed {version} failed"))?;
         let hash = hex::encode(Sha256::digest(&archive));
         let is_listed = String::from_utf8_lossy(&sums).lines().any(|line| line.split_whitespace().eq([hash.as_str(), name]));
         if !is_listed {
             bail!("The download of yumed {version} is damaged");
         }
-        let (exe, version) = (self.exe.clone(), version.to_string());
-        tokio::task::spawn_blocking(move || replace(&exe, &unpack(&archive)?, &version)).await?
+        let Some(cargo) = cargo else { return Ok(Ready::Download { archive, version: version.to_string() }) };
+        let commit = String::from_utf8_lossy(&archive).trim().to_string();
+        let built = cargo.build(&self.repository, &commit, version, &self.build_dir).await;
+        if built.is_err() {
+            self.clean();
+        }
+        Ok(Ready::Built(cargo, built?))
+    }
+
+    pub async fn apply(&self, ready: Ready) -> Result<()> {
+        match ready {
+            Ready::Download { archive, version } => {
+                let exe = self.exe.clone();
+                tokio::task::spawn_blocking(move || replace(&exe, &unpack(&archive)?, &version)).await?
+            }
+            Ready::Built(cargo, built) => cargo.replace(&self.repository, &built, &self.build_dir).await,
+        }
     }
 
     /// The version is signed too, so that an old release cannot get a new number.
@@ -186,7 +228,7 @@ pub fn old_exe(exe: &Path) -> PathBuf {
     exe.with_file_name("yumed.old.exe")
 }
 
-fn version_of(program: &Path) -> Result<String> {
+pub(crate) fn version_of(program: &Path) -> Result<String> {
     for attempt in 0.. {
         match std::process::Command::new(program).arg("--version").stdin(std::process::Stdio::null()).output() {
             // Another thread that starts a program right now can still have the new file open

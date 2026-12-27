@@ -68,7 +68,7 @@ fn key(n: u8) -> Ed25519KeyPair {
 
 fn updater(url: &str, exe: &Path) -> Updater {
     let public_key = key(1).public_key().as_ref().to_vec();
-    Updater { releases: url.into(), public_key, exe: exe.into(), current: "0.0.1".into() }
+    Updater { releases: url.into(), public_key, exe: exe.into(), current: "0.0.1".into(), repository: "https://example.invalid/yumed".into(), build_dir: exe.with_file_name("build") }
 }
 
 fn leftovers(dir: &Path) -> Vec<String> {
@@ -136,8 +136,6 @@ async fn refuses_anything_else() {
     files.lock().unwrap().remove("v0.9.0/SHA256SUMS.sig");
     refuses("0.9.0", "signature of yumed 0.9.0 is missing").await;
 
-    let cargo = Updater { exe: "/home/me/.cargo/bin/yumed".into(), ..updater };
-    assert!(cargo.install("0.9.0").await.unwrap_err().to_string().contains("cargo install"));
 }
 
 #[tokio::test]

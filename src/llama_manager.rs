@@ -57,6 +57,8 @@ fn with_pictures(messages: &[Value]) -> Vec<Value> {
 pub enum ReplyPart {
     Text(String),
     Tool(ToolUse),
+    /// A piece for another program, see `completions`
+    Chunk(Value),
 }
 
 /// How much the model read and wrote for a reply, including what it did with tools.
@@ -307,16 +309,27 @@ impl LlamaManager {
         if self.mock {
             self.stream_mock_response(&messages, &tools, on_part).await
         } else {
-            let target_url = if let Some(ref custom_url) = self.local_api_url {
-                custom_url.clone()
-            } else if let Some(port) = self.active_port().await {
-                format!("http://127.0.0.1:{}", port)
-            } else {
-                return Err(anyhow!("llama-server engine is not active or has exited"));
-            };
-
-            self.stream_local_api_response(&target_url, messages, tools, on_part).await
+            let endpoint = self.endpoint().await?.unwrap_or_default();
+            self.stream_local_api_response(endpoint, messages, tools, on_part).await
         }
+    }
+
+    /// Where the model answers. Nothing in mock mode.
+    pub(crate) async fn endpoint(&self) -> Result<Option<String>> {
+        if self.mock {
+            return Ok(None);
+        }
+        let base_url = match (&self.local_api_url, self.active_port().await) {
+            (Some(url), _) => url.trim_end_matches('/').to_string(),
+            (None, Some(port)) => format!("http://127.0.0.1:{port}"),
+            (None, None) => return Err(anyhow!("llama-server engine is not active or has exited")),
+        };
+        let is_whole = base_url.ends_with("/chat/completions");
+        Ok(Some(if is_whole { base_url } else { format!("{base_url}/v1/chat/completions") }))
+    }
+
+    pub(crate) fn http_client(&self) -> &Client {
+        &self.http_client
     }
 
     async fn stream_mock_response<F, Fut>(&self, messages: &[Value], tools: &[Value], mut on_part: F) -> Result<Option<Usage>>
@@ -374,7 +387,7 @@ impl LlamaManager {
     /// Lets the model answer, and use tools in between.
     async fn stream_local_api_response<F, Fut>(
         &self,
-        base_url: &str,
+        endpoint: String,
         mut messages: Vec<Value>,
         mut tools: Vec<Value>,
         mut on_part: F,
@@ -383,11 +396,6 @@ impl LlamaManager {
         F: FnMut(ReplyPart) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let endpoint = if base_url.ends_with("/chat/completions") {
-            base_url.to_string()
-        } else {
-            format!("{}/v1/chat/completions", base_url.trim_end_matches('/'))
-        };
         if self.checks_before_tools.load(Ordering::SeqCst) {
             // Not at the same time, since the model may only have one slot
             for name in [tools::WEB_SEARCH, tools::GENERATE_IMAGE] {

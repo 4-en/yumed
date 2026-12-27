@@ -35,7 +35,9 @@ To install without automatic updates, use `curl -fsSL https://yume.host/install.
 
 `yumed` only installs updates that are signed with a key that is not stored on GitHub. So even someone who gets access to this repository cannot send a program to your computer that way. The first installation relies on HTTPS and GitHub.
 
-Versions before 0.5.0 cannot update themselves. Run the install command once. If you built `yumed` with cargo, it never updates itself; run the `cargo install` command again.
+Versions before 0.5.0 cannot update themselves. Run the install command once.
+
+If you installed `yumed` with cargo, updates use cargo too: it compiles the new version on your computer, which can take several minutes, while your nodes keep running. It builds exactly the commit that the signed release names. This is off at first, so turn it on with `yumed --auto-update on`, or use `yumed --update`. It needs Rust and a C compiler like the first installation, and version 0.7.0 or newer; before that, run the `cargo install` command again. Versions that were built from a fork or a folder of your own are never replaced.
 
 ### Build it yourself
 
@@ -69,6 +71,8 @@ The first start downloads [llama.cpp](https://github.com/ggml-org/llama.cpp) and
 | `yumed --disconnect <node-id>` | Remove a node |
 | `yumed --local-url <url>` | Use a running OpenAI-compatible server, such as Ollama, instead of llama.cpp |
 | `yumed --llama-server <program>` | Use your own llama.cpp, see below |
+| `yumed --use <access>` | Let other programs on this computer use your nodes, see below, or `off` |
+| `yumed --api` | Show the address, key and models for them |
 | `yumed --autostart on` | Start in the background with this computer, or `off` to stop doing that |
 | `yumed --help` | Show all options |
 
@@ -86,6 +90,10 @@ yumed --llama-args "--ctx-size 8192 --gpu-layers 0"   # optional
 ```
 
 This applies to all chat models on this computer. Your program is used where it is, so a new build is used the next time a model is loaded. `yumed` never changes it and does not replace it if it fails. `--llama-server default` and `--llama-args ""` undo this. `--sd-server` does the same for images and videos.
+
+### Other programs
+
+Editors, scripts and other programs that work with the OpenAI API can use your nodes at `http://localhost:24848/v1`, from any of your computers. `yumed` encrypts their requests before they leave the computer. For nodes on the same computer, they do not leave it, and this also works offline. Allow it for a node and create the command under **Other programs** on the Nodes page. The computer with the program needs no model and no graphics card. Keep the command private: it contains secrets.
 
 ### Memory
 
@@ -124,7 +132,7 @@ At least 2 GB of the drive always stay free. The files are encrypted before they
 - Everything is stored in `~/.yume`: settings, node keys, llama.cpp, models and stored files, unless you chose another folder for those. To uninstall, run `yumed --autostart off` and `yumed --stop`, then delete that folder and the program itself (or run `cargo uninstall yumed` if you built it).
 - It connects to the relay (`wss://api.yume.host`, or another one set with `--relay`), looks for updates of itself on GitHub unless that is turned off, and downloads llama.cpp from GitHub and models from the address you choose, usually Hugging Face.
 - If you allow it to start automatically, it adds a systemd user service (Linux), a launch agent (macOS) or an entry under `Run` in your part of the registry (Windows).
-- It listens on `127.0.0.1:24848`, so that the web app and the commands above can control it. Browsers may only do so from `https://yume.host` and addresses you add with `--allow-origin`. Other programs on your computer can control it too. Don't use `--host 0.0.0.0` in a network you don't trust.
+- It listens on `127.0.0.1:24848`, so that the web app and the commands above can control it. Browsers may only do so from `https://yume.host` and addresses you add with `--allow-origin`. Other programs on your computer can control it too. The API for them (`/v1`) needs a key, which is in `~/.yume/api.json`. Don't use `--host 0.0.0.0` in a network you don't trust.
 
 Keep the connect command private: it contains the secrets of your node.
 

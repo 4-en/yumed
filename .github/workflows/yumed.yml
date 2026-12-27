@@ -158,6 +158,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # Copies of yumed that were installed with cargo build this commit when they update themselves
+          git rev-parse HEAD >dist/yumed-source-commit.txt
           cd dist
           sha256sum yumed-* | tee SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "yumed ${TAG#v}" \

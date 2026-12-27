@@ -3,6 +3,7 @@ use crate::downloader::{progress, step, Progress};
 use crate::engine::Pause;
 use crate::hardware::System;
 use crate::image_models::{self, ImageModel};
+use crate::local_api;
 use crate::models::{self, Fit, Model};
 use crate::node_manager::{NodeManager, UpdateInfo};
 use crate::storage::{self, StorageOptions};
@@ -24,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
+use crate::update::Updater;
 
 pub const DEFAULT_LOCAL_PORT: u16 = 24848;
 
@@ -182,6 +184,13 @@ fn is_trusted_host(headers: &HeaderMap) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok()
 }
 
+async fn guard_host(req: Request, next: Next) -> Response {
+    match is_trusted_host(req.headers()) {
+        true => next.run(req).await,
+        false => (StatusCode::FORBIDDEN, "Untrusted Host header. Use localhost or an IP address.").into_response(),
+    }
+}
+
 /// Rejects untrusted browser requests before they reach a handler. CORS headers alone only
 /// stop a page from reading responses; simple cross-site POSTs would still be executed.
 /// Requests without an Origin header (the CLI, curl) are allowed.
@@ -224,6 +233,8 @@ pub fn build_router(node_manager: Arc<NodeManager>, extra_origins: &[String]) ->
         .allow_methods([Method::GET, Method::POST])
         .allow_headers([header::CONTENT_TYPE]);
 
+    // Has its own rules: other programs may use it, but only with a key
+    let api = local_api::router(Arc::clone(&node_manager));
     Ok(Router::new()
         .route("/health", get(handle_health))
         .route("/api/health", get(handle_health))
@@ -244,7 +255,8 @@ pub fn build_router(node_manager: Arc<NodeManager>, extra_origins: &[String]) ->
         .layer(cors)
         // Added last so it runs first, including for CORS preflights
         .layer(middleware::from_fn_with_state(Arc::new(allowed), guard_request))
-        .with_state(node_manager))
+        .with_state(node_manager)
+        .merge(api.layer(middleware::from_fn(guard_host))))
 }
 
 async fn handle_health(State(mgr): State<Arc<NodeManager>>) -> Json<HealthResponse> {
@@ -435,12 +447,28 @@ async fn handle_get_update(State(mgr): State<Arc<NodeManager>>) -> Json<UpdateIn
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct UpdateResponse {
     pub version: Option<String>,
+    /// Whether that still takes minutes. `/api/update` tells then when it is done.
+    #[serde(default)]
+    pub is_building: bool,
 }
 
 async fn handle_update(State(mgr): State<Arc<NodeManager>>) -> Result<Json<UpdateResponse>, ApiError> {
-    let result = finish(async move { mgr.install_update().await }).await;
-    let version = result.map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(Json(UpdateResponse { version }))
+    let failed = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    if !mgr.updater.as_ref().is_some_and(Updater::uses_cargo) {
+        let version = finish(async move { mgr.install_update().await }).await.map_err(failed)?;
+        return Ok(Json(UpdateResponse { version, is_building: false }));
+    }
+    // Longer than a browser waits for an answer
+    let installing = mgr.begin_update().await.map_err(failed)?;
+    let version = installing.as_ref().map(|i| i.version.clone());
+    if let Some(installing) = installing {
+        tokio::spawn(async move {
+            if let Err(e) = mgr.finish_update(installing, false).await {
+                warn!("The update failed: {e:#}");
+            }
+        });
+    }
+    Ok(Json(UpdateResponse { is_building: version.is_some(), version }))
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -722,7 +750,7 @@ impl LocalDaemonClient {
     /// Returns the new version once it runs, or nothing if there is none.
     pub async fn update(&self) -> Result<Option<String>> {
         let url = format!("{}/api/update", self.base_url);
-        let resp = self.client.post(url).timeout(Duration::from_secs(600)).send().await?;
+        let resp = self.client.post(&url).timeout(Duration::from_secs(600)).send().await?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Err(anyhow!("The yumed that is running is too old for this. Run the install command from https://yume.host/help again"));
         }
@@ -730,7 +758,23 @@ impl LocalDaemonClient {
             let answer = resp.json::<ApiResponse>().await?;
             return Err(anyhow!(answer.error.unwrap_or_else(|| "The update failed".to_string())));
         }
-        let Some(version) = resp.json::<UpdateResponse>().await?.version else { return Ok(None) };
+        let answer = resp.json::<UpdateResponse>().await?;
+        let Some(version) = answer.version else { return Ok(None) };
+        if answer.is_building {
+            println!("cargo is compiling yumed {version}, which can take several minutes. It continues if you close this.");
+        }
+        while answer.is_building {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // No answer: it is starting again
+            let Ok(info) = self.client.get(&url).send().await else { break };
+            let Ok(info) = info.json::<UpdateInfo>().await else { break };
+            if let Some(error) = info.error {
+                return Err(anyhow!(error));
+            }
+            if info.installing.is_none() {
+                break;
+            }
+        }
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(500)).await;
             if self.get_health().await.is_ok_and(|health| health.version == version) {

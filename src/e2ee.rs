@@ -13,8 +13,8 @@ use base64::prelude::*;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use hpke::{
-    aead::AesGcm256, kdf::HkdfSha256, kem::DhP256HkdfSha256, setup_receiver, Deserializable,
-    Kem as KemTrait, OpModeR, Serializable,
+    aead::AesGcm256, kdf::HkdfSha256, kem::DhP256HkdfSha256, setup_receiver, setup_sender, Deserializable,
+    Kem as KemTrait, OpModeR, OpModeS, Serializable,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,8 @@ const REPLY_PADDING: usize = 256;
 const IMAGE_PADDING: usize = 64 * 1024;
 /// Small enough that replies on the same connection don't have to wait long
 const IMAGE_PIECE: usize = 190_000;
+/// Requests are padded to a multiple of this.
+const REQUEST_PADDING: usize = 1024;
 const MAX_REMEMBERED_REQUESTS: usize = 100_000;
 
 pub fn encode(bytes: &[u8]) -> String {
@@ -117,6 +119,9 @@ pub struct RequestBody {
     /// Stops the job, or forgets its result
     #[serde(default)]
     pub forget: bool,
+    /// The request of another program instead of the messages, see `completions`
+    #[serde(default)]
+    pub completion: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -317,6 +322,73 @@ impl NodeIdentity {
     }
 }
 
+fn reply_key(secret: &[u8; 32], enc: &[u8], reply_nonce: &[u8]) -> Result<(Aes256Gcm, [u8; 12])> {
+    let salt = [enc, reply_nonce].concat();
+    let hkdf = Hkdf::<Sha256>::new(Some(&salt), secret);
+    let (mut key, mut base_nonce) = ([0u8; 32], [0u8; 12]);
+    hkdf.expand(b"key", &mut key).map_err(|e| anyhow!("{e}"))?;
+    hkdf.expand(b"nonce", &mut base_nonce).map_err(|e| anyhow!("{e}"))?;
+    Ok((Aes256Gcm::new_from_slice(&key)?, base_nonce))
+}
+
+fn nonce_at(mut nonce: [u8; 12], counter: u64) -> [u8; 12] {
+    for (byte, count) in nonce[4..].iter_mut().zip(counter.to_be_bytes()) {
+        *byte ^= count;
+    }
+    nonce
+}
+
+/// What the web app remembers about a trusted key.
+pub fn hash_public_key(public_key: &str) -> Result<String> {
+    Ok(encode(&Sha256::digest(decode(public_key)?)))
+}
+
+/// Encrypts a request to a node, like the web app. The caller must have checked that this is the node's key.
+pub fn seal_request(node_id: &str, public_key: &str, mut request: Value, now: i64) -> Result<(Envelope, ReplyOpener)> {
+    let raw_key = decode(public_key)?;
+    let key = <Kem as KemTrait>::PublicKey::from_bytes(&raw_key).map_err(|e| anyhow!("Invalid node key: {e}"))?;
+    let info = format!("yume/e2ee/v1 request\0{node_id}");
+    let failed = |_| anyhow!("Could not encrypt the request");
+    let (enc, mut context) = setup_sender::<AesGcm256, HkdfSha256, Kem>(&OpModeS::Base, &key, info.as_bytes())
+        .map_err(failed)?;
+    request["ts"] = json!(now);
+    let mut plaintext = request.to_string().into_bytes();
+    plaintext.resize(plaintext.len().next_multiple_of(REQUEST_PADDING), b' ');
+    let ct = context.seal(&plaintext, b"").map_err(failed)?;
+    let mut secret = [0u8; 32];
+    context.export(b"yume/e2ee/v1 reply", &mut secret).map_err(failed)?;
+    let enc = enc.to_bytes().to_vec();
+    let kid = encode(&Sha256::digest(&raw_key)[..8]);
+    let envelope = Envelope { v: PROTOCOL_VERSION, kid, enc: encode(&enc), ct: encode(&ct) };
+    Ok((envelope, ReplyOpener { secret, enc, key: None, counter: 0 }))
+}
+
+/// Decrypts the parts of one reply. Any missing, reordered or altered part makes it fail.
+pub struct ReplyOpener {
+    secret: [u8; 32],
+    enc: Vec<u8>,
+    /// Known once the first part arrived
+    key: Option<(Aes256Gcm, [u8; 12])>,
+    counter: u64,
+}
+
+impl ReplyOpener {
+    /// `chunk` is a message from the relay.
+    pub fn open(&mut self, chunk: &Value) -> Result<Value> {
+        let altered = || anyhow!("Part of the reply was altered or lost on the way.");
+        if self.key.is_none() {
+            let nonce = decode(chunk["nonce"].as_str().ok_or_else(altered)?)?;
+            self.key = Some(reply_key(&self.secret, &self.enc, &nonce)?);
+        }
+        let (cipher, base_nonce) = self.key.as_ref().ok_or_else(altered)?;
+        let ct = decode(chunk["ct"].as_str().ok_or_else(altered)?)?;
+        let nonce = nonce_at(*base_nonce, self.counter);
+        let plaintext = cipher.decrypt(Nonce::from_slice(&nonce), ct.as_slice()).map_err(|_| altered())?;
+        self.counter += 1;
+        serde_json::from_slice(&plaintext).map_err(|_| altered())
+    }
+}
+
 /// Encrypts the parts of one reply, in order.
 pub struct ReplySealer {
     cipher: Aes256Gcm,
@@ -327,17 +399,8 @@ pub struct ReplySealer {
 
 impl ReplySealer {
     fn new(secret: &[u8; 32], enc: &[u8], reply_nonce: [u8; 32]) -> Result<Self> {
-        let salt = [enc, &reply_nonce].concat();
-        let hkdf = Hkdf::<Sha256>::new(Some(&salt), secret);
-        let (mut key, mut base_nonce) = ([0u8; 32], [0u8; 12]);
-        hkdf.expand(b"key", &mut key).map_err(|e| anyhow!("{e}"))?;
-        hkdf.expand(b"nonce", &mut base_nonce).map_err(|e| anyhow!("{e}"))?;
-        Ok(Self {
-            cipher: Aes256Gcm::new_from_slice(&key)?,
-            base_nonce,
-            reply_nonce,
-            counter: 0,
-        })
+        let (cipher, base_nonce) = reply_key(secret, enc, &reply_nonce)?;
+        Ok(Self { cipher, base_nonce, reply_nonce, counter: 0 })
     }
 
     /// Returns the next relay message. The counter in the nonce fixes each part's position.
@@ -358,11 +421,7 @@ impl ReplySealer {
     }
 
     fn seal_bytes(&mut self, client_id: &str, plaintext: &[u8]) -> Result<Value> {
-
-        let mut nonce = self.base_nonce;
-        for (byte, count) in nonce[4..].iter_mut().zip(self.counter.to_be_bytes()) {
-            *byte ^= count;
-        }
+        let nonce = nonce_at(self.base_nonce, self.counter);
         let ct = self
             .cipher
             .encrypt(Nonce::from_slice(&nonce), plaintext)
@@ -407,8 +466,18 @@ impl ReplySealer {
         })
     }
 
-    pub fn error(&mut self, client_id: &str, error: &str) -> Result<Value> {
-        self.seal(client_id, &json!({ "error": error }))
+    /// Pieces of an answer for another program
+    pub fn chunks(&mut self, client_id: &str, chunks: &[Value]) -> Result<Value> {
+        self.seal(client_id, &json!({ "chunks": chunks }))
+    }
+
+    /// `status`: for other programs, the HTTP status that suits it
+    pub fn error(&mut self, client_id: &str, error: &str, status: Option<u16>) -> Result<Value> {
+        let mut part = json!({ "error": error });
+        if let Some(status) = status {
+            part["status"] = json!(status);
+        }
+        self.seal(client_id, &part)
     }
 
     /// Marks the end inside the encryption, so that a reply cut off by the relay is noticed.

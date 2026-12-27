@@ -1,3 +1,4 @@
+use crate::completions::{self, refuse, Refused};
 use crate::e2ee::{unix_now, Envelope, NodeIdentity, ReplySealer};
 use crate::engine::{Engine, Place, Status};
 use crate::llama_manager::{LlamaManager, ReplyPart};
@@ -29,6 +30,11 @@ const KEEP_ALIVE: Duration = Duration::from_secs(20);
 
 /// When a node got a request the last time, in Unix time
 static LAST_REQUEST: AtomicI64 = AtomicI64::new(0);
+
+/// Keeps an update from starting now
+pub fn note_request() {
+    LAST_REQUEST.store(unix_now(), Ordering::Relaxed);
+}
 
 pub fn seconds_since_request() -> i64 {
     unix_now() - LAST_REQUEST.load(Ordering::Relaxed)
@@ -77,6 +83,14 @@ pub struct RelayClient {
 enum Creation {
     Image(Value),
     Video(Value),
+}
+
+/// What a model should answer
+enum Question {
+    /// `tools` are the definitions of those that the model may use
+    Chat { messages: Vec<Value>, tools: Vec<Value> },
+    /// From another program
+    Completion(Value),
 }
 
 /// What a browser wants from an image or video node
@@ -157,6 +171,9 @@ impl RelayClient {
             if matches!(&self.worker, Worker::Model { engine: Engine::Text(manager), .. } if manager.can_see()) {
                 message["vision"] = json!(true);
             }
+            if matches!(&self.worker, Worker::Model { engine: Engine::Text(_), .. }) {
+                message["api"] = json!(true);
+            }
             Message::Text(message.to_string().into())
         };
         write.send(hello(&mut pairing_secret)).await?;
@@ -208,7 +225,7 @@ impl RelayClient {
                 continue;
             }
             running.retain(|_, request| !request.is_finished());
-            LAST_REQUEST.store(unix_now(), Ordering::Relaxed);
+            note_request();
             let request_id = client_id.clone();
             let worker = self.worker.clone();
             let secret = self.pairing_secret.borrow().clone();
@@ -316,16 +333,28 @@ impl RelayClient {
                 Self::answer_image(&send, &place, manager, &client_id, work, is_guest, &mut reply).await
             }
             (Engine::Text(manager), None) => {
-                let tools = tools::definitions(&request.tools, &request.tool_options);
-                let messages = request.messages;
-                Self::answer_text(&send, &place, Arc::clone(manager), &client_id, messages, tools, &mut reply).await
+                let question = match request.completion {
+                    // Only the server knows whether the owner allowed other programs
+                    Some(_) if payload["api"] != true => Err(refuse(403, "This node does not allow other programs")),
+                    Some(completion) => Ok(Question::Completion(completion)),
+                    None => {
+                        let tools = tools::definitions(&request.tools, &request.tool_options);
+                        Ok(Question::Chat { messages: request.messages, tools })
+                    }
+                };
+                match question {
+                    Ok(question) => Self::answer_text(&send, &place, Arc::clone(manager), &client_id, question, &mut reply).await,
+                    Err(e) => Err(e),
+                }
             }
             (Engine::Image(_), None) => Err(anyhow!("This node creates images or videos and cannot chat")),
             (Engine::Text(_), Some(_)) => Err(anyhow!("This node cannot create images or videos")),
         };
-        if let Err(e) = result.map_err(|e| place.explain(e)) {
+        if let Err(e) = result {
+            let status = e.downcast_ref::<Refused>().map(|refused| refused.status);
+            let e = place.explain(e);
             error!("A request failed: {}", e);
-            send(reply.error(&client_id, &e.to_string())?).await?;
+            send(reply.error(&client_id, &e.to_string(), status)?).await?;
         }
         send(reply.done(&client_id)?).await?;
         // Tells the relay, which cannot read the line above, that it can close the request
@@ -429,19 +458,14 @@ impl RelayClient {
         place: &Place,
         llama_manager: Arc<LlamaManager>,
         client_id: &str,
-        messages: Vec<Value>,
-        tools: Vec<Value>,
+        question: Question,
         reply: &mut ReplySealer,
     ) -> Result<()>
     where
         F: Fn(Value) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        info!(
-            "Processing inference request for client {} ({} messages)",
-            client_id,
-            messages.len()
-        );
+        info!("Processing inference request for client {}", client_id);
 
         // The model may have to be loaded, or to wait for another one
         let waiting = place.turn();
@@ -458,26 +482,29 @@ impl RelayClient {
         let (token_tx, mut token_rx) = mpsc::channel::<ReplyPart>(256);
         let model = Arc::clone(&llama_manager);
         let inference = async move {
-            llama_manager
-                .stream_inference(messages, tools, |part| {
-                    let token_tx = token_tx.clone();
-                    async move {
-                        token_tx
-                            .send(part)
-                            .await
-                            .map_err(|_| anyhow!("The connection to the relay was lost"))
-                    }
-                })
-                .await
+            let on_part = |part| {
+                let token_tx = token_tx.clone();
+                async move { token_tx.send(part).await.map_err(|_| anyhow!("The connection to the relay was lost")) }
+            };
+            match question {
+                Question::Chat { messages, tools } => llama_manager.stream_inference(messages, tools, on_part).await,
+                Question::Completion(request) => completions::stream(&llama_manager, &request, on_part).await,
+            }
         };
         let forwarding = async {
             let mut pending = String::new();
+            let mut chunks: Vec<Value> = Vec::new();
+            // A long text can take minutes to read before the model writes anything
+            let mut quiet = interval(KEEP_ALIVE);
+            quiet.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            quiet.tick().await;
             let mut ticks = interval(REPLY_INTERVAL);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let result = loop {
                 tokio::select! {
                     token = token_rx.recv() => match token {
                         Some(ReplyPart::Text(text)) => pending.push_str(&text),
+                        Some(ReplyPart::Chunk(chunk)) => chunks.push(chunk),
                         Some(ReplyPart::Tool(tool)) => {
                             let text = std::mem::take(&mut pending);
                             let sent = async {
@@ -492,13 +519,24 @@ impl RelayClient {
                         }
                         None => break Ok(()),
                     },
-                    _ = ticks.tick(), if !pending.is_empty() => {
-                        let sent = match reply.text(client_id, &std::mem::take(&mut pending)) {
+                    // Only one of them is ever used
+                    _ = ticks.tick(), if !pending.is_empty() || !chunks.is_empty() => {
+                        let message = match chunks.is_empty() {
+                            true => reply.text(client_id, &std::mem::take(&mut pending)),
+                            false => reply.chunks(client_id, &std::mem::take(&mut chunks)),
+                        };
+                        let sent = match message {
                             Ok(message) => send(message).await,
                             Err(e) => Err(e),
                         };
                         if sent.is_err() {
                             break sent;
+                        }
+                        quiet.reset();
+                    }
+                    _ = quiet.tick() => {
+                        if let Err(e) = send(json!({ "client_id": client_id, "type": "waiting" })).await {
+                            break Err(e);
                         }
                     }
                 }
@@ -508,6 +546,9 @@ impl RelayClient {
             result?;
             if !pending.is_empty() {
                 send(reply.text(client_id, &pending)?).await?;
+            }
+            if !chunks.is_empty() {
+                send(reply.chunks(client_id, &chunks)?).await?;
             }
             Ok::<(), anyhow::Error>(())
         };
@@ -532,6 +573,9 @@ impl RelayClient {
         }
         send(stats).await?;
 
-        inference_result.map(|_| ()).map_err(|e| anyhow!("The node could not finish the reply: {e}"))
+        inference_result.map(|_| ()).map_err(|e| match e.is::<Refused>() {
+            true => e,
+            false => anyhow!("The node could not finish the reply: {e}"),
+        })
     }
 }
