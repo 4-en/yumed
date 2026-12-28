@@ -184,6 +184,7 @@ fn options() -> Options {
         max_steps: MAX_STEPS,
         max_pixels: 4096 * 4096,
         latent_scaling: true,
+        soft_masks: true,
         upscalers: vec!["Lanczos".into(), "Latent (bicubic antialiased)".into()],
         ..Options::default()
     }
@@ -210,6 +211,7 @@ fn requests_are_checked_and_rebuilt() {
     assert_eq!((&body["strength"], &body["seed"]), (&json!(0.4), &json!(5)));
     assert_eq!(body["mask_image"], mask(1536, 1024));
     assert_eq!(body["embed_image_metadata"], false);
+    assert!(check(json!({ "prompt": "x", "soft_mask": true })).is_err(), "without a mask");
     assert_eq!(check(json!({ "prompt": "x" })).unwrap()["sample_params"]["sample_steps"], 24);
 
     let latent = json!({
@@ -611,4 +613,70 @@ async fn paused_node_says_so_and_still_tells_what_it_can_do() {
     assert_eq!(parts[0]["options"]["defaults"]["steps"], 4);
     manager.resume().await.unwrap();
     image(&browser.ask(json!({ "image": { "prompt": "fox" } }), true).await.0);
+}
+
+#[test]
+fn masks_get_soft_edges() {
+    use yume_engine::soft_mask::{has_fixed_size, inputs, probe, soften};
+    // What sd-server returned for a small image with one step
+    let script = include_str!("../testdata/inpaint.dgl");
+    let body = json!({
+        "width": 1024, "height": 768, "sample_params": { "sample_steps": 20 }, "init_image": "aQ==", "mask_image": "bQ==", "ref_images": ["cg=="]
+    });
+    assert!(!has_fixed_size(script));
+    assert!(has_fixed_size(&script.replace("    model = base_model", "    reference = size(320, 256)")));
+    assert_eq!(probe(&body, false)["sample_params"]["sample_steps"], 1);
+    assert_eq!((&probe(&body, false)["width"], &probe(&body, true)["width"]), (&json!(320), &json!(1024)));
+
+    let soft = soften(script, &body, 90).unwrap();
+    for line in [
+        "    steps = 20", "    width = 1024", "    height = 768", "    input_mask = image::decode(input_mask_file)",
+        "    return image::encode(image::to_u8(image), format = \"webp\", quality = 90, metadata = \"\")",
+    ] {
+        assert!(soft.lines().any(|l| l == line), "{line}");
+    }
+    assert!(!soft.contains("threshold = 0.5)"));
+    // The area grows, and the last part ends in the variable that the rest of the script uses
+    let samples: Vec<&str> = soft.lines().filter(|l| l.contains(" = sample(")).collect();
+    assert_eq!(samples.len(), 8);
+    assert!(samples[0].starts_with("    latent_0 = sample(start, ") && samples[7].starts_with("    latent = sample(latent_6, "));
+    assert!(samples[0].ends_with("threshold = 0.9375))") && samples[7].ends_with("threshold = 0.0625))"));
+    assert_eq!(inputs(&body)["reference_0_file"], json!({ "type": "bytes", "value": "cg==" }));
+
+    // A prompt cannot add to the script, and an unknown script is left alone
+    let tricky = script.replace("a wooden barrel", "x\\n    steps = 1\\nfn main(a) {\\n");
+    assert_eq!(soften(&tricky, &body, 90).unwrap().lines().filter(|l| l.starts_with("    steps = 20")).count(), 1);
+    assert!(soften(&script.replace("denoise_mask = mask_latent", "denoise_mask = other"), &body, 90).is_none());
+    assert!(soften(&script.replace(", threshold = 0.5)", ", threshold = 0.4)"), &body, 90).is_none());
+    assert!(soften("", &body, 90).is_none());
+}
+
+/// Needs SD_SERVER_PATH, YUME_TEST_IMAGE (a model), YUME_TEST_START and YUME_TEST_MASK (files of 1024 x 1024)
+#[tokio::test]
+#[ignore]
+async fn live_soft_mask() {
+    tracing_subscriber::fmt().with_test_writer().try_init().ok();
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(NodeManager::new(dir.path().into(), false, None));
+    let mut browser = Browser::connect(&manager, "images", "image", std::env::var("YUME_TEST_IMAGE").ok()).await;
+    let options = browser.ask(json!({ "image_options": true }), false).await.0[0]["options"].clone();
+    assert_eq!(options["soft_masks"], true);
+    let file = |name: &str| BASE64_STANDARD.encode(std::fs::read(std::env::var(name).unwrap()).unwrap());
+    let request = json!({
+        "prompt": "a wooden barrel with apples on the mossy ground in a misty forest", "seed": 42, "width": 1024, "height": 1024,
+        "init_image": file("YUME_TEST_START"), "mask_image": file("YUME_TEST_MASK"), "strength": 0.95, "soft_mask": true
+    });
+    for with_reference in [false, true, false] {
+        let mut request = request.clone();
+        if with_reference && options["max_references"].as_u64() > Some(0) {
+            request["reference_images"] = json!([request["init_image"]]);
+        }
+        let started = Instant::now();
+        let (parts, _) = browser.ask(json!({ "image": request }), false).await;
+        let data = image(&parts);
+        println!("reference {with_reference}: {:.1} s, {:?}", started.elapsed().as_secs_f64(),
+            parts.iter().filter_map(|p| p.get("progress")).map(|p| format!("{}{}", p["stage"].as_str().unwrap(), p["step"])).collect::<Vec<_>>());
+        std::fs::write(format!("{}-{with_reference}.webp", std::env::var("YUME_TEST_OUTPUT").unwrap()), data).unwrap();
+    }
+    manager.stop_all().await;
 }

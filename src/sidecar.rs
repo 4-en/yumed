@@ -14,7 +14,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{info, warn};
 
-const LOAD_TIMEOUT: Duration = Duration::from_secs(300);
+pub const LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub struct Sidecar {
     name: &'static str,
@@ -60,6 +60,7 @@ impl Sidecar {
         mut cmd: Command,
         port: u16,
         is_verbose: bool,
+        load_timeout: Duration,
         health: impl Fn() -> RequestBuilder,
     ) -> Result<()> {
         let name = self.name;
@@ -78,7 +79,7 @@ impl Sidecar {
             self.keep_logs(stderr, is_verbose);
         }
 
-        if let Err(e) = self.wait_until_ready(&mut child, health).await {
+        if let Err(e) = self.wait_until_ready(&mut child, load_timeout, health).await {
             let _ = child.kill().await;
             self.report_failure(e.to_string());
             return Err(e);
@@ -126,9 +127,9 @@ impl Sidecar {
     }
 
     /// Large models can take minutes to load from a slow disk; a crash is noticed right away.
-    async fn wait_until_ready(&self, child: &mut Child, health: impl Fn() -> RequestBuilder) -> Result<()> {
+    async fn wait_until_ready(&self, child: &mut Child, load_timeout: Duration, health: impl Fn() -> RequestBuilder) -> Result<()> {
         let started = std::time::Instant::now();
-        while started.elapsed() < LOAD_TIMEOUT {
+        while started.elapsed() < load_timeout {
             if let Ok(Some(status)) = child.try_wait() {
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 return Err(anyhow!(
@@ -152,7 +153,7 @@ impl Sidecar {
         Err(anyhow!(
             "{} was not ready within {} seconds: {}",
             self.name,
-            LOAD_TIMEOUT.as_secs(),
+            load_timeout.as_secs(),
             error_summary(&self.recent_logs).await
         ))
     }

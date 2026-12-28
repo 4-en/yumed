@@ -22,6 +22,7 @@ pub mod relay_client;
 pub mod sd_installer;
 pub mod sd_manager;
 pub mod sidecar;
+pub mod soft_mask;
 pub mod storage;
 pub mod tools;
 pub mod update;

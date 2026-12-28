@@ -727,7 +727,7 @@ impl NodeManager {
         Ok(Worker::Model { engine, place })
     }
 
-    async fn resolve_model_path(&self, source: Option<&str>) -> Result<PathBuf> {
+    pub async fn resolve_model_path(&self, source: Option<&str>) -> Result<PathBuf> {
         let models_dir = self.work_dir.join("models");
         let _ = std::fs::create_dir_all(&models_dir);
 
@@ -768,12 +768,38 @@ impl NodeManager {
         };
 
         let target_file = models_dir.join(&filename);
-        if !target_file.exists() {
-            info!("Downloading GGUF model from {} to {}...", download_url, target_file.display());
+        // Large models are split into several files, and llama.cpp finds the others next to the first one
+        let files = crate::gguf::parts(&target_file);
+        if files.len() > 1 {
+            // Otherwise a full disk would only be noticed after hours
+            let size = |file: &PathBuf| {
+                let partial = PathBuf::from(format!("{}.part", file.display()));
+                [file, &partial].iter().filter_map(|f| std::fs::metadata(f).ok()).map(|f| f.len()).sum::<u64>()
+            };
+            let there = files.iter().map(size).sum::<u64>() as f64 / 1e9;
+            let free = crate::hardware::free_disk_bytes(&models_dir).map(|bytes| bytes as f64 / 1e9);
+            if let (Some(model), Some(free)) = (models::find(src), free) {
+                let missing = model.download_gb - there;
+                // The size in the list is rounded and includes the file for photos
+                if missing > free + 1.0 {
+                    return Err(anyhow!("Not enough disk space: {missing:.0} GB are needed, but only {free:.0} GB are free"));
+                }
+            }
+        }
+        for file in files {
+            if file.exists() {
+                continue;
+            }
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let url = match download_url.strip_suffix(&filename) {
+                Some(folder) => format!("{folder}{name}"),
+                None => download_url.clone(),
+            };
+            info!("Downloading GGUF model from {} to {}...", url, file.display());
             self.downloader
-                .download_file(&download_url, &target_file)
+                .download_file(&url, &file)
                 .await
-                .map_err(|e| anyhow!("Could not download the model from {}: {}", download_url, e))?;
+                .map_err(|e| anyhow!("Could not download the model from {}: {}", url, e))?;
         }
 
         Ok(target_file)

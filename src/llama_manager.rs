@@ -1,5 +1,5 @@
 use crate::gguf::{self, ModelSize};
-use crate::sidecar::Sidecar;
+use crate::sidecar::{Sidecar, LOAD_TIMEOUT};
 use crate::tools::{self, ImageCall, ToolUse, Tools};
 use crate::written_calls::TextFilter;
 use anyhow::{anyhow, bail, Result};
@@ -226,7 +226,9 @@ impl LlamaManager {
         }
 
         let health_url = format!("http://127.0.0.1:{port}/health");
-        self.sidecar.start(cmd, port, is_verbose, || self.http_client.get(&health_url)).await
+        // The largest models are hundreds of GB
+        let load_timeout = LOAD_TIMEOUT + std::time::Duration::from_secs_f64(self.memory_gb() * 3.0);
+        self.sidecar.start(cmd, port, is_verbose, load_timeout, || self.http_client.get(&health_url)).await
     }
 
     pub async fn stop_server(&self) {
@@ -253,7 +255,7 @@ impl LlamaManager {
             return 0.0;
         }
         let size = |path: &PathBuf| std::fs::metadata(path).map_or(0.0, |file| file.len() as f64 / 1e9 * 1.1);
-        match size(&self.model_path) {
+        match gguf::parts(&self.model_path).iter().map(size).sum() {
             0.0 => 0.0,
             model => model + self.vision_path.as_ref().map_or(0.0, size) + 2.0,
         }

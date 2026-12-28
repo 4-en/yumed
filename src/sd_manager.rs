@@ -6,7 +6,8 @@
 use crate::e2ee::write_private_file;
 use crate::jobs::Jobs;
 use crate::image_models::{self, Defaults, LocalFiles, Lora, Spec, VideoFormat};
-use crate::sidecar::Sidecar;
+use crate::sidecar::{Sidecar, LOAD_TIMEOUT};
+use crate::soft_mask;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::prelude::*;
 use rand::{Rng, RngCore};
@@ -51,6 +52,8 @@ const MAX_IMAGE_BYTES: usize = 20_000_000;
 /// One of the names that sd-server lists as upscalers
 const LATENT_UPSCALER: &str = "Latent (bicubic antialiased)";
 const QUALITY: u32 = 90;
+/// Not a job of sd-server: it becomes one or two others
+const SOFT_MASK_JOB: &str = "soft_mask";
 const MIN_VIDEO_SIDE: u32 = 256;
 const VIDEO_SIDE_STEP: u32 = 32;
 /// So that five seconds fit into the 5 MB that can be saved
@@ -77,6 +80,8 @@ pub struct ImageRequest {
     pub init_image: Option<String>,
     /// Which part of it to change, as a PNG of the size of the new image: white is changed, black is kept
     pub mask_image: Option<String>,
+    /// Grey parts of the mask change less, so that new content fits to what is around it
+    pub soft_mask: bool,
     /// How much to change it, from 0 to 1
     pub strength: Option<f64>,
     /// The width and height of a smaller start image, which is then enlarged in the latent space of the model
@@ -135,6 +140,8 @@ pub struct Options {
     pub fixed_steps: bool,
     /// Whether start images can be enlarged in the latent space
     pub latent_scaling: bool,
+    /// Whether masks can have soft edges
+    pub soft_masks: bool,
     /// For the high-res fix. Empty if it is not possible
     pub upscalers: Vec<String>,
     /// 0 if the model cannot use reference images
@@ -282,7 +289,7 @@ impl SdManager {
             cmd.arg("--lora-model-dir").arg(loras);
         }
         Sidecar::use_own_libraries(&mut cmd, &self.bin_path);
-        self.sidecar.start(cmd, port, false, || self.request(reqwest::Method::GET, port, "capabilities")).await
+        self.sidecar.start(cmd, port, false, LOAD_TIMEOUT, || self.request(reqwest::Method::GET, port, "capabilities")).await
     }
 
     fn request(&self, method: reqwest::Method, port: u16, path: &str) -> RequestBuilder {
@@ -330,6 +337,11 @@ impl SdManager {
                 Some(dir) => tokio::task::spawn_blocking(move || image_models::loras(&dir, kind.as_deref())).await?,
                 None => Vec::new(),
             };
+            // Needs a version of sd-server that runs scripts
+            let soft_masks = self.mock || {
+                let port = self.port().await?;
+                self.request(reqwest::Method::GET, port, "dgl/templates").send().await.is_ok_and(|r| r.status().is_success())
+            };
             // The second pass would not use the special steps of a model that has them
             let upscalers: Vec<String> = known["upscalers"].as_array().into_iter().flatten()
                 .filter_map(|u| u["name"].as_str())
@@ -346,6 +358,7 @@ impl SdManager {
                 max_pixels: MAX_PIXELS,
                 fixed_steps: self.spec.sigmas.is_some(),
                 latent_scaling: upscalers.iter().any(|name| name == LATENT_UPSCALER),
+                soft_masks,
                 upscalers,
                 max_references: self.spec.max_references(),
                 video: self.spec.video.clone(),
@@ -368,7 +381,7 @@ impl SdManager {
         let seed = request.seed.unwrap_or_else(|| rand::thread_rng().gen());
         let options = self.options(is_guest).await?;
         let body = build_request(&request, seed, &options)?;
-        self.create("img_gen", body, seed, on_progress).await
+        self.create(if request.soft_mask { SOFT_MASK_JOB } else { "img_gen" }, body, seed, on_progress).await
     }
 
     pub async fn generate_video(&self, request: VideoRequest, is_guest: bool, on_progress: impl Fn(Progress)) -> Result<Image> {
@@ -395,13 +408,48 @@ impl SdManager {
             }
             if is_video { MOCK_VIDEO } else { MOCK_IMAGE }.to_vec()
         } else {
-            self.run_job(job, &body, total, on_progress).await?
+            if job == SOFT_MASK_JOB {
+                on_progress(Progress { stage: "loading", step: 0, total, ahead: 0 });
+            }
+            let softened = if job == SOFT_MASK_JOB { self.soften(&body).await } else { None };
+            match softened {
+                Some(softened) => {
+                    let stages = Some(soft_mask::stages(total));
+                    self.run_job("dgl/jobs", &softened, total, stages, on_progress).await?.0
+                }
+                None => self.run_job(if is_video { job } else { "img_gen" }, &body, total, None, on_progress).await?.0,
+            }
         };
         let format = if is_video { "webm" } else { "webp" };
         Ok(Image { format, data, seed, generation_ms: started.elapsed().as_millis() as u64 })
     }
 
-    async fn run_job(&self, job: &str, body: &Value, total: u32, on_progress: impl Fn(Progress)) -> Result<Vec<u8>> {
+    /// The job for a mask with soft edges. `None` if this sd-server cannot do that, which then gets a normal mask.
+    async fn soften(&self, body: &Value) -> Option<Value> {
+        for is_full_size in [false, true] {
+            let script = match self.run_job("img_gen", &soft_mask::probe(body, is_full_size), 1, None, |_| {}).await {
+                Ok((_, script)) => script?,
+                Err(e) => {
+                    warn!("Could not prepare the soft mask: {e}");
+                    return None;
+                }
+            };
+            if !is_full_size && soft_mask::has_fixed_size(&script) {
+                continue;
+            }
+            let source = soft_mask::soften(&script, body, QUALITY);
+            if source.is_none() {
+                warn!("This version of sd-server cannot use masks with soft edges");
+            }
+            return source.map(|source| json!({ "source": source, "inputs": soft_mask::inputs(body) }));
+        }
+        None
+    }
+
+    /// Returns the file, and the script that sd-server ran for it. `stages`: into how many parts the steps are divided
+    async fn run_job(
+        &self, job: &str, body: &Value, total: u32, stages: Option<u32>, on_progress: impl Fn(Progress),
+    ) -> Result<(Vec<u8>, Option<String>)> {
         let port = self.port().await?;
         let response = self.request(reqwest::Method::POST, port, job).json(body).send().await?;
         let status = response.status();
@@ -418,7 +466,7 @@ impl SdManager {
                 self.request(reqwest::Method::GET, port, &path).send().await?.error_for_status()?.json().await?;
             match job["status"].as_str().unwrap_or_default() {
                 "queued" | "generating" => {
-                    let progress = read_progress(&job["progress"], total);
+                    let progress = read_progress(&job["progress"], total, stages);
                     if last.as_ref() != Some(&progress) {
                         on_progress(progress.clone());
                         last = Some(progress);
@@ -428,12 +476,12 @@ impl SdManager {
                 "completed" => {
                     cancel.0 = None;
                     let result = &job["result"];
-                    let text = result["images"][0]["b64_json"].as_str().or(result["b64_json"].as_str());
+                    let text = [&result["images"][0], result, &result["media"][0]].into_iter().find_map(|r| r["b64_json"].as_str());
                     let data = BASE64_STANDARD.decode(text.unwrap_or_default()).context("sd-server sent a damaged file")?;
                     if data.is_empty() || data.len() > MAX_IMAGE_BYTES {
                         bail!("sd-server sent no usable file");
                     }
-                    return Ok(data);
+                    return Ok((data, result["images"][0]["generation_info"].as_str().map(Into::into)));
                 }
                 _ => {
                     cancel.0 = None;
@@ -450,8 +498,13 @@ fn error_text(job: &Value) -> String {
     text.chars().take(300).collect()
 }
 
-fn read_progress(progress: &Value, total: u32) -> Progress {
+fn read_progress(progress: &Value, total: u32, stages: Option<u32>) -> Progress {
     let number = |key: &str| progress[key].as_u64().map(|n| n as u32);
+    if let (Some(stages), Some("sampling" | "preparing"), Some(pass @ 1..)) = (stages, progress["stage"].as_str(), number("pass")) {
+        // sd-server counts the steps of each part
+        let step = (pass - 1) * total / stages + number("completed").unwrap_or(0);
+        return Progress { stage: "sampling", step: step.min(total), total, ahead: 0 };
+    }
     match progress["stage"].as_str().unwrap_or_default() {
         "sampling" => Progress {
             stage: "sampling",
@@ -606,6 +659,9 @@ pub fn build_request(request: &ImageRequest, seed: u32, options: &Options) -> Re
             bail!("The mask has to be a PNG file of at most 200 KB with the size of the new image");
         }
         body["mask_image"] = json!(mask);
+    }
+    if request.soft_mask && (request.mask_image.is_none() || !options.soft_masks) {
+        bail!("A mask with soft edges is not possible here");
     }
     if !request.reference_images.is_empty() {
         if request.reference_images.len() > options.max_references as usize {

@@ -713,6 +713,19 @@ async fn test_failed_launch_is_reported_and_never_replaced_by_mock_replies() {
 }
 
 #[tokio::test]
+async fn test_all_parts_of_a_split_model_are_downloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve("200 OK", "part", 4).await.replace("model.gguf", "big/m-00001-of-00003.gguf");
+    let mut manager = NodeManager::new(dir.path().to_path_buf(), false, None);
+    manager.downloader = fast_downloader();
+    let path = manager.resolve_model_path(Some(&url)).await.unwrap();
+    assert_eq!(path, dir.path().join("models/m-00001-of-00003.gguf"));
+    for part in 1..=3 {
+        assert_eq!(std::fs::read(dir.path().join(format!("models/m-0000{part}-of-00003.gguf"))).unwrap(), b"part");
+    }
+}
+
+#[tokio::test]
 async fn test_download_is_complete_or_absent() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("file");
@@ -983,11 +996,14 @@ fn test_recommended_model_suits_the_computer() {
 
     let models = all();
     for pair in models.windows(2) {
-        assert!(pair[0].download_gb < pair[1].download_gb && pair[0].memory_gb < pair[1].memory_gb);
+        assert!(pair[0].download_gb < pair[1].download_gb);
+        assert!(pair[0].memory_gb < pair[1].memory_gb || pair[1].ram_gb.is_some());
     }
     for m in &models {
-        assert!(m.source.starts_with("hf:") && m.source.ends_with(".gguf") && m.source.split('/').count() == 3);
-        assert!(m.memory_gb > m.download_gb, "{}", m.id);
+        assert!(m.source.starts_with("hf:") && m.source.ends_with(".gguf") && m.source.split('/').count() >= 3);
+        // The lookup table of DeepSeek stays on the disk
+        let on_disk = if m.id.starts_with("deepseek") { 209.0 } else { 0.0 };
+        assert!(m.memory_gb + m.ram_gb.unwrap_or(0.0) + on_disk > m.download_gb * 0.98, "{}", m.id);
         assert_eq!(find(&m.source).as_ref(), Some(m));
     }
 
@@ -997,13 +1013,26 @@ fn test_recommended_model_suits_the_computer() {
         let s = system(Some(gb), 32.0, None);
         let model = recommend(&s);
         assert_eq!(fit(&model, &s), Fit::Good);
-        assert!(model.memory_gb <= gb && model.download_gb >= last);
+        assert!(model.memory_gb <= gb && model.download_gb >= last && !model.only_by_choice);
         last = model.download_gb;
     }
     // A full disk, a computer without a graphics card, and one where nothing fits
     assert!(recommend(&system(Some(24.0), 64.0, Some(8.0))).download_gb <= 5.0);
     assert!(recommend(&system(None, 128.0, None)).download_gb <= 3.0);
     assert_eq!(recommend(&system(None, 1.0, Some(0.5))), models[0]);
+
+    // Partly in normal memory
+    let split = models.iter().find(|m| m.ram_gb.is_some()).unwrap();
+    assert_eq!(fit(split, &system(Some(24.0), 64.0, None)), Fit::Good);
+    assert_eq!(fit(split, &system(Some(24.0), 16.0, None)), Fit::TooBig);
+    assert_eq!(fit(split, &system(Some(8.0), 96.0, None)), Fit::Slow);
+
+    // Only for the best hardware
+    let largest = models.last().unwrap();
+    assert!(largest.only_by_choice);
+    assert_eq!(fit(largest, &system(Some(24.0), 64.0, None)), Fit::TooBig);
+    assert_eq!(fit(largest, &system(Some(24.0), 512.0, None)), Fit::Good);
+    assert_eq!(fit(largest, &system(Some(384.0), 256.0, None)), Fit::Good);
 
     assert_eq!(parse_nvidia_smi("NVIDIA GeForce RTX 3090, 24576\n"), Some(("NVIDIA GeForce RTX 3090".into(), 24.0)));
     assert_eq!(parse_nvidia_smi("A, 8192\nA, 8192\n"), Some(("2 x A".into(), 16.0)));

@@ -107,7 +107,7 @@ fn read_file(path: &Path) -> Result<ModelSize> {
 }
 
 /// Large models can be split into files that end with "-00001-of-00003.gguf".
-fn parts(path: &Path) -> Vec<PathBuf> {
+pub fn parts(path: &Path) -> Vec<PathBuf> {
     let split = || {
         let stem = path.file_name()?.to_str()?.strip_suffix(".gguf")?;
         let (start, count) = stem.rsplit_once("-of-")?;

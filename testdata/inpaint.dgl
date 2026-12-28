@@ -1,0 +1,69 @@
+# version: 0.0.0
+
+var {
+    cfg_scale = 1.0
+    eta = 0.0
+    height = 256
+    method = "euler"
+    model_path = "/models/flux-2-klein-4b-Q4_0.gguf"
+    negative_prompt = ""
+    prompt = "a wooden barrel with apples on the mossy ground in a misty forest"
+    rng_type = "cuda"
+    scheduler = "flux2"
+    seed = 42
+    steps = 1
+    strength = 0.949999988079071
+    text_path = "/models/Qwen3-4B-Q4_K_M.gguf"
+    vae_path = "/models/flux2-klein-vae.safetensors"
+    width = 320
+
+}
+
+fn fit_canvas(input, width, height, mode) {
+    shape = tensor::shape(input)
+    crop_width = math::min(shape[1], math::floor(shape[2] * width / height))
+    crop_height = math::min(shape[2], math::floor(shape[1] * height / width))
+    start = [math::floor((shape[1] - crop_width) / 2), math::floor((shape[2] - crop_height) / 2)]
+    cropped = tensor::crop(input, axes = [1, 2], start = start, size = [crop_width, crop_height])
+    return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = mode)
+}
+
+fn slice_sigmas_by_strength(sigmas, strength) {
+    steps = tensor::numel(sigmas) - 1
+    retained = math::min(math::floor(steps * strength) + 1, steps)
+    return sigmas[steps - retained:]
+}
+
+
+fn main(input_image, input_mask) {
+    base_model = load_dit(model_path, family = "flux2_klein")
+    base_text = load_text_encoder(text_path, family = "flux2_klein")
+    vae = load_vae(vae_path, family = "flux2_klein")
+
+    model = base_model
+    text = base_text
+    encode_rng = make_rng(rng_type, seed = seed)
+    source = fit_canvas(input_image, width, height, mode = "nearest")
+    image_base = vae_to_dit_latents(vae, vae_encode(vae, image::to_f32(source, channels = 3), rng = encode_rng))
+    base = image_base
+
+    mask_pixels = tensor::threshold(image::to_f32(fit_canvas(tensor::grayscale(input_mask, axis = 0), width, height, mode = "nearest_exact")), threshold = 0.5)
+    base_shape = tensor::shape(base)
+    mask_scale = [math::floor(width / base_shape[0]), math::floor(height / base_shape[1])]
+    mask_latent = tensor::max_pool2d(mask_pixels, kernel = mask_scale, stride = mask_scale)
+    positive_text = encode_prompt(text, prompt, width = width, height = height, clip_skip = -1)
+    negative_text = positive_text
+    positive = positive_text
+    negative = negative_text
+    pos = predictor(model, positive, circular_x = false, circular_y = false, guidance = 3.5, prediction = "auto")
+    neg = predictor(model, negative, circular_x = false, circular_y = false, guidance = 3.5, prediction = "auto")
+    guided = cfg(pos, neg, scale = cfg_scale)
+    full_sigmas = make_sigmas(guided, latent = base, steps = steps, scheduler = scheduler)
+    sigmas = slice_sigmas_by_strength(full_sigmas, strength)
+    rng = make_rng(rng_type, seed = seed)
+    sampler_rng = rng
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = method, rng = sampler_rng, eta = eta, observer = preview(decoder = vae, circular_x = false, circular_y = false), base = base, denoise_mask = mask_latent)
+    image = vae_decode(vae, dit_to_vae_latents(vae, latent))
+    return {image = image, latent = latent}
+}

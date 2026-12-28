@@ -24,11 +24,17 @@ pub struct Model {
     pub download_gb: f64,
     /// Graphics memory it needs, including a normal conversation
     pub memory_gb: f64,
+    /// For models that keep a large part in normal memory: how much of that they need too
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_gb: Option<f64>,
     pub license: String,
     /// Options for llama-server. Thinking is off for small models, which often do not find an end.
     pub args: Vec<String>,
     /// For models that would otherwise search the web for every message, even a greeting
     pub checks_before_search: bool,
+    /// Never chosen automatically, because it is only right for some people
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_by_choice: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +66,16 @@ pub fn find(source: &str) -> Option<Model> {
 pub fn fit(model: &Model, system: &System) -> Fit {
     // The rest is for the system and other programs
     let usable_ram = system.ram_gb * 0.6;
+    if let Some(ram) = model.ram_gb {
+        let has_ram = ram <= usable_ram;
+        return match system.gpu_memory_gb {
+            // Several cards can hold all of it
+            Some(gpu) if model.memory_gb + ram <= gpu => Fit::Good,
+            Some(gpu) if model.memory_gb <= gpu && has_ram => Fit::Good,
+            _ if model.memory_gb + ram <= system.gpu_memory_gb.unwrap_or(0.0) + usable_ram => Fit::Slow,
+            _ => Fit::TooBig,
+        };
+    }
     match system.gpu_memory_gb {
         Some(gpu) if model.memory_gb <= gpu => Fit::Good,
         None if model.download_gb <= MAX_CPU_DOWNLOAD_GB && model.memory_gb <= usable_ram => Fit::Good,
@@ -73,6 +89,6 @@ pub fn recommend(system: &System) -> Model {
     let mut models = all();
     // llama.cpp and the CUDA libraries need space too
     let has_space = |m: &Model| system.free_disk_gb.is_none_or(|free| m.download_gb + 3.0 <= free);
-    let best = models.iter().rposition(|m| fit(m, system) == Fit::Good && has_space(m)).unwrap_or(0);
+    let best = models.iter().rposition(|m| !m.only_by_choice && fit(m, system) == Fit::Good && has_space(m)).unwrap_or(0);
     models.swap_remove(best)
 }
